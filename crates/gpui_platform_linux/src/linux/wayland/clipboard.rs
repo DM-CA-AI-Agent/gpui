@@ -10,12 +10,77 @@ use wayland_client::{Connection, protocol::wl_data_offer::WlDataOffer};
 use wayland_protocols::wp::primary_selection::zv1::client::zwp_primary_selection_offer_v1::ZwpPrimarySelectionOfferV1;
 
 use crate::linux::platform::{PIPE_READ_TIMEOUT, clipboard_image, read_fd_with_timeout};
-use gpui::{ClipboardImagePreferences, ClipboardItem, Image, ImageFormat};
+use gpui::{
+    ClipboardEntry, ClipboardImagePreferences, ClipboardItem, ExternalPaths, Image, ImageFormat,
+};
+use url::Url;
+
+/// The files of `item` and whether they were cut, if it holds any.
+fn clipboard_files(item: &ClipboardItem) -> Option<(&ExternalPaths, bool)> {
+    let paths = item.entries().iter().find_map(|entry| match entry {
+        ClipboardEntry::ExternalPaths(paths) if !paths.paths().is_empty() => Some(paths),
+        _ => None,
+    })?;
+    let cut = item.entries().iter().any(|entry| {
+        matches!(entry, ClipboardEntry::String(text) if text.metadata.as_deref() == Some("cut"))
+    });
+    Some((paths, cut))
+}
+
+/// The bytes of a file list in the type `mime_type`.
+fn file_list_bytes(paths: &ExternalPaths, cut: bool, mime_type: &str) -> Vec<u8> {
+    let urls = paths
+        .paths()
+        .iter()
+        .filter_map(|path| Url::from_file_path(path).ok());
+    if mime_type == COPIED_FILES_MIME_TYPE {
+        let mut list = String::from(if cut { "cut" } else { "copy" });
+        for url in urls {
+            list.push('\n');
+            list.push_str(url.as_str());
+        }
+        list.into_bytes()
+    } else {
+        urls.map(|url| format!("{url}\r\n"))
+            .collect::<String>()
+            .into_bytes()
+    }
+}
+
+/// An item holding the local files a list names, or `None` if it names none.
+///
+/// The paths are also given as text, one per line, whose metadata is `cut` or `copy`.
+fn file_list_item(list: &str) -> Option<ClipboardItem> {
+    let cut = list.lines().next() == Some("cut");
+    let paths: Vec<_> = list
+        .lines()
+        .filter_map(|line| Url::parse(line.trim_end()).ok())
+        .filter(|url| url.scheme() == "file")
+        .filter_map(|url| url.to_file_path().ok())
+        .collect();
+    if paths.is_empty() {
+        return None;
+    }
+    let text = paths
+        .iter()
+        .map(|path| path.to_string_lossy())
+        .collect::<Vec<_>>()
+        .join("\n");
+    let mut item =
+        ClipboardItem::new_string_with_metadata(text, if cut { "cut" } else { "copy" }.into());
+    item.entries.insert(
+        0,
+        ClipboardEntry::ExternalPaths(ExternalPaths(paths.into_iter().collect())),
+    );
+    Some(item)
+}
 
 /// Text mime types that we'll offer to other programs.
 pub(crate) const TEXT_MIME_TYPES: [&str; 3] =
     ["text/plain;charset=utf-8", "UTF8_STRING", "text/plain"];
 pub(crate) const FILE_LIST_MIME_TYPE: &str = "text/uri-list";
+/// What file managers use to say whether files were copied or cut.
+const COPIED_FILES_MIME_TYPE: &str = "x-special/gnome-copied-files";
 
 /// Text mime types that we'll accept from other programs.
 pub(crate) const ALLOWED_TEXT_MIME_TYPES: [&str; 2] = ["text/plain;charset=utf-8", "UTF8_STRING"];
@@ -119,6 +184,16 @@ impl<T: ReceiveData> DataOffer<T> {
         Some(ClipboardItem::new_string(result))
     }
 
+    fn read_files(&self, connection: &Connection) -> Option<ClipboardItem> {
+        [COPIED_FILES_MIME_TYPE, FILE_LIST_MIME_TYPE]
+            .into_iter()
+            .filter(|mime_type| self.has_mime_type(mime_type))
+            .find_map(|mime_type| {
+                let bytes = self.read_bytes(connection, mime_type)?;
+                file_list_item(&String::from_utf8(bytes).ok()?)
+            })
+    }
+
     fn read_image(
         &self,
         connection: &Connection,
@@ -187,6 +262,9 @@ impl Clipboard {
     /// The mime types to offer for `item`: its image's, then text.
     pub(super) fn mime_types(item: &ClipboardItem) -> Vec<String> {
         let mut types = Vec::new();
+        if clipboard_files(item).is_some() {
+            types.extend([COPIED_FILES_MIME_TYPE, FILE_LIST_MIME_TYPE].map(str::to_owned));
+        }
         if let Some(image) = clipboard_image(item) {
             types.push(image.format.mime_type().to_string());
         }
@@ -200,7 +278,11 @@ impl Clipboard {
         let Some(contents) = self.contents.as_ref() else {
             return;
         };
-        if let Some(image) = clipboard_image(contents)
+        if let Some((paths, cut)) = clipboard_files(contents)
+            && [COPIED_FILES_MIME_TYPE, FILE_LIST_MIME_TYPE].contains(&mime_type.as_str())
+        {
+            self.send_bytes(fd, file_list_bytes(paths, cut, &mime_type));
+        } else if let Some(image) = clipboard_image(contents)
             && image.format.mime_type() == mime_type
         {
             self.send_bytes(fd, image.bytes.clone());
@@ -240,7 +322,8 @@ impl Clipboard {
         }
 
         let item = offer
-            .read_text(&self.connection)
+            .read_files(&self.connection)
+            .or_else(|| offer.read_text(&self.connection))
             .or_else(|| offer.read_image(&self.connection, preferences))?;
 
         self.cached_read = Some(item.clone());
@@ -337,5 +420,26 @@ mod tests {
             offer.read_image(&connection, &preferences),
             Some(Image::from_bytes(ImageFormat::PNG, b"png".to_vec()).into())
         );
+    }
+
+    #[test]
+    fn cut_files_survive_a_round_trip() {
+        let paths = ExternalPaths(["/tmp/a b".into(), "/tmp/c".into()].into_iter().collect());
+        let list = file_list_bytes(&paths, true, COPIED_FILES_MIME_TYPE);
+        assert_eq!(list, b"cut\nfile:///tmp/a%20b\nfile:///tmp/c");
+
+        let item = file_list_item(std::str::from_utf8(&list).unwrap()).unwrap();
+        assert_eq!(clipboard_files(&item), Some((&paths, true)));
+        assert_eq!(item.text().unwrap(), "/tmp/a b\n/tmp/c");
+        assert_eq!(
+            Clipboard::mime_types(&item)[..2],
+            [COPIED_FILES_MIME_TYPE, FILE_LIST_MIME_TYPE]
+        );
+    }
+
+    #[test]
+    fn a_list_of_web_addresses_holds_no_files() {
+        assert!(file_list_item("https://example.com/\r\n").is_none());
+        assert!(file_list_item("copy").is_none());
     }
 }

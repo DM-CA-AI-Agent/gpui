@@ -3674,7 +3674,8 @@ pub enum ClipboardEntry {
     String(ClipboardString),
     /// An image entry
     Image(Image),
-    /// A file entry
+    /// A file entry. On Wayland it is offered to other programs as a list of
+    /// files, and as cut ones if a string entry beside it has the metadata `cut`.
     ExternalPaths(crate::ExternalPaths),
 }
 
