@@ -357,7 +357,7 @@ impl LinuxPlatform {
             return Ok(renderer.clone());
         }
         let renderer = SharedRenderer(Rc::new(RefCell::new(
-            gpui_renderer_wgpu::WgpuHeadlessRenderer::new()?,
+            gpui_renderer_wgpu::WgpuHeadlessRenderer::new_transparent()?,
         )));
         *shared = Some(renderer.clone());
         Ok(renderer)
@@ -2372,6 +2372,8 @@ impl gpui::PlatformHeadlessRenderer for SharedRenderer {
 }
 
 /// GPUI inside a program that runs its own calloop event loop, such as a compositor.
+///
+/// Uncovered parts of an image are transparent and its pixels have premultiplied alpha.
 ///
 /// Start the app with `Application::with_platform(embedded.platform()).run_embedded(..)`,
 /// watch [`AsFd::as_fd`](std::os::fd::AsFd) for readability and call
