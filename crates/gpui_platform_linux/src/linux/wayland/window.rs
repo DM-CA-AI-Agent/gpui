@@ -7,8 +7,9 @@ use std::{
 };
 
 use calloop::ping::Ping;
-use futures::channel::oneshot::Receiver;
+use futures::channel::oneshot::{self, Receiver};
 use gpui_util::collections::FxHashMap;
+use std::sync::Mutex;
 
 use raw_window_handle as rwh;
 use wayland_backend::client::ObjectId;
@@ -1881,6 +1882,27 @@ impl PlatformWindow for WaylandWindow {
             }
             token.commit();
         }
+    }
+
+    fn activation_token(&self) -> Option<oneshot::Receiver<String>> {
+        let state = self.borrow();
+        let activation = state.globals.activation.as_ref()?;
+        let (sender, receiver) = oneshot::channel();
+        let token = activation.get_activation_token(
+            &state.globals.qh,
+            PendingActivation::Token(Mutex::new(Some(sender))),
+        );
+        if let Some(app_id) = state.app_id.clone() {
+            token.set_app_id(app_id);
+        }
+        if let Some(context) = state.client.activation_context() {
+            token.set_serial(context.serial.as_raw(), &state.globals.seat);
+            token.set_surface(&context.requesting_surface);
+        } else {
+            token.set_surface(&state.surface);
+        }
+        token.commit();
+        Some(receiver)
     }
 
     fn request_attention(&self) {

@@ -7504,6 +7504,16 @@ impl Window {
         self.platform_window.activate();
     }
 
+    /// Asks the compositor for a token that lets another application take focus,
+    /// for handing to an app this window launches or notifies. On Wayland this is
+    /// an `xdg_activation_v1` token; ask while handling the user's click or key
+    /// press, or the compositor may refuse the focus change later.
+    ///
+    /// Returns `None` where activation tokens are not supported.
+    pub fn request_activation_token(&self) -> Option<oneshot::Receiver<String>> {
+        self.platform_window.activation_token()
+    }
+
     /// Requests that the operating system draw attention to this window.
     pub fn request_attention(&self) {
         self.platform_window.request_attention();

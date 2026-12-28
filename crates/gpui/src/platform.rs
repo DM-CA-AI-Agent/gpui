@@ -1416,6 +1416,11 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
         answers: &[PromptButton],
     ) -> Option<oneshot::Receiver<usize>>;
     fn activate(&self);
+    /// Asks for a token another application can use to take focus, where the
+    /// platform has such a thing. See [`crate::Window::request_activation_token`].
+    fn activation_token(&self) -> Option<oneshot::Receiver<String>> {
+        None
+    }
     /// Requests that the operating system draw attention to this window.
     fn request_attention(&self) {}
     fn is_active(&self) -> bool;
