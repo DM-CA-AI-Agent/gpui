@@ -1438,6 +1438,12 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     }
     /// Requests that the operating system draw attention to this window.
     fn request_attention(&self) {}
+    /// Asks the compositor to send its own shortcuts to this window while it
+    /// is focused, or gives them back.
+    fn set_inhibit_system_shortcuts(&self, _inhibit: bool) {}
+    /// Makes this window a child of another program's window, named by the
+    /// handle that program exported.
+    fn set_foreign_parent(&self, _handle: &str) {}
     fn is_active(&self) -> bool;
     /// The current [`WindowVisibility`]. Read once when the window is created;
     /// afterwards changes arrive through [`Self::on_visibility_change`].

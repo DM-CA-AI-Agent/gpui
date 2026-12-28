@@ -22,8 +22,10 @@ use wayland_protocols::ext::background_effect::v1::client::ext_background_effect
 use wayland_protocols::ext::session_lock::v1::client::{
     ext_session_lock_surface_v1, ext_session_lock_v1,
 };
+use wayland_protocols::wp::keyboard_shortcuts_inhibit::zv1::client::zwp_keyboard_shortcuts_inhibitor_v1;
 use wayland_protocols::wp::viewporter::client::wp_viewport;
 use wayland_protocols::xdg::decoration::zv1::client::zxdg_toplevel_decoration_v1;
+use wayland_protocols::xdg::foreign::zv2::client::zxdg_imported_v2;
 use wayland_protocols::xdg::shell::client::xdg_popup;
 use wayland_protocols::xdg::shell::client::xdg_positioner;
 use wayland_protocols::xdg::shell::client::xdg_surface;
@@ -117,6 +119,9 @@ pub(super) struct WaylandWindowState {
     app_id: Option<String>,
     appearance: WindowAppearance,
     kde_blur: Option<org_kde_kwin_blur::OrgKdeKwinBlur>,
+    foreign_parent: Option<zxdg_imported_v2::ZxdgImportedV2>,
+    shortcuts_inhibitor:
+        Option<zwp_keyboard_shortcuts_inhibitor_v1::ZwpKeyboardShortcutsInhibitorV1>,
     background_effects: Option<ext_background_effect_surface_v1::ExtBackgroundEffectSurfaceV1>,
     viewport: Option<wp_viewport::WpViewport>,
     outputs: FxHashMap<ObjectId, Output>,
@@ -703,6 +708,8 @@ impl WaylandWindowState {
             title: title.to_string(),
             app_id: options.app_id,
             kde_blur: None,
+            shortcuts_inhibitor: None,
+            foreign_parent: None,
             background_effects: None,
             viewport,
             globals,
@@ -841,6 +848,14 @@ impl Drop for WaylandWindow {
         // Destroy blur first, this has no dependencies.
         if let Some(blur) = &state.kde_blur {
             blur.release();
+        }
+
+        if let Some(inhibitor) = state.shortcuts_inhibitor.take() {
+            inhibitor.destroy();
+        }
+
+        if let Some(parent) = state.foreign_parent.take() {
+            parent.destroy();
         }
 
         // Destroy background effects, this has no dependencies.
@@ -2003,6 +2018,45 @@ impl PlatformWindow for WaylandWindow {
             token.set_app_id(app_id);
             token.set_surface(&state.surface);
             token.commit();
+        }
+    }
+
+    fn set_inhibit_system_shortcuts(&self, inhibit: bool) {
+        let mut state = self.borrow_mut();
+        if !inhibit {
+            if let Some(inhibitor) = state.shortcuts_inhibitor.take() {
+                inhibitor.destroy();
+            }
+            return;
+        }
+        // A second inhibitor for the same surface and seat is a protocol error.
+        if state.shortcuts_inhibitor.is_some() {
+            return;
+        }
+        if let Some(manager) = &state.globals.shortcuts_inhibit_manager {
+            let inhibitor = manager.inhibit_shortcuts(
+                &state.surface,
+                &state.globals.seat,
+                &state.globals.qh,
+                (),
+            );
+            state.shortcuts_inhibitor = Some(inhibitor);
+        }
+    }
+
+    fn set_foreign_parent(&self, handle: &str) {
+        let mut state = self.borrow_mut();
+        // Only a toplevel can have a parent; anything else is a protocol error.
+        if !matches!(state.surface_state, WaylandSurfaceState::Xdg(_)) {
+            return;
+        }
+        let Some(importer) = &state.globals.foreign_importer else {
+            return;
+        };
+        let imported = importer.import_toplevel(handle.to_owned(), &state.globals.qh, ());
+        imported.set_parent_of(&state.surface);
+        if let Some(old) = state.foreign_parent.replace(imported) {
+            old.destroy();
         }
     }
 

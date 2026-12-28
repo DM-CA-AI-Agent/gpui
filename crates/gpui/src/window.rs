@@ -7557,6 +7557,25 @@ impl Window {
         self.platform_window.request_attention();
     }
 
+    /// Asks for the system's keyboard shortcuts to reach this window while it
+    /// is focused, as for recording a new shortcut, or gives them back.
+    ///
+    /// The compositor may refuse, and keeps shortcuts of its own for getting
+    /// out. Implemented on Wayland; does nothing elsewhere.
+    pub fn set_inhibit_system_shortcuts(&self, inhibit: bool) {
+        self.platform_window.set_inhibit_system_shortcuts(inhibit);
+    }
+
+    /// Keeps this window above another program's window, as a file chooser is
+    /// kept above the program that asked for it. `handle` is what that program
+    /// exported with xdg-foreign, without the `wayland:` prefix of a portal's
+    /// parent window.
+    ///
+    /// Implemented for Wayland toplevels; does nothing elsewhere.
+    pub fn set_foreign_parent(&self, handle: &str) {
+        self.platform_window.set_foreign_parent(handle);
+    }
+
     /// Minimize the current window at the platform level.
     pub fn minimize_window(&self) {
         self.platform_window.minimize();
