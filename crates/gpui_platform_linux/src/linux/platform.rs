@@ -289,6 +289,9 @@ pub(crate) struct LinuxPlatform {
     event_loop: RefCell<Option<EventLoop<'static, ()>>>,
     loop_handle: LoopHandle<'static, ()>,
     connection: RefCell<DisplayConnection>,
+    /// The scale factor to render headless windows at, when they are to be rendered at all.
+    #[cfg(feature = "headless-renderer")]
+    offscreen_scale_factor: Option<f32>,
     clipboard_image_preferences: RefCell<ClipboardImagePreferences>,
     allowed_modes: WindowingModes,
     /// The mode to start in, applied when `run` starts. Windowed in the process's own
@@ -322,6 +325,14 @@ fn headless_connection(common: &RefCell<LinuxCommon>) -> DisplayConnection {
 }
 
 impl LinuxPlatform {
+    /// Creates a headless platform whose windows render off screen.
+    #[cfg(feature = "headless-renderer")]
+    pub(crate) fn offscreen(scale_factor: f32) -> Self {
+        let mut platform = Self::new(WindowingModes::HEADLESS);
+        platform.offscreen_scale_factor = Some(scale_factor);
+        platform
+    }
+
     /// Creates the platform, headless until `run` connects it in its initial mode.
     pub(crate) fn new(allowed_modes: WindowingModes) -> Self {
         let startup = StartupEnvironment {
@@ -341,6 +352,8 @@ impl LinuxPlatform {
             common,
             event_loop: RefCell::new(Some(event_loop)),
             loop_handle,
+            #[cfg(feature = "headless-renderer")]
+            offscreen_scale_factor: None,
             connection: RefCell::new(connection),
             clipboard_image_preferences: RefCell::default(),
             allowed_modes,
@@ -795,6 +808,13 @@ impl Platform for LinuxPlatform {
         let window_bounds = options.window_bounds;
         let appearance = self.window_appearance();
         let connection = self.connection.borrow();
+        #[cfg(feature = "headless-renderer")]
+        if let Some(scale_factor) = self.offscreen_scale_factor
+            && let DisplayConnection::Headless(windows) = &*connection
+        {
+            let renderer = Box::new(gpui_renderer_wgpu::WgpuHeadlessRenderer::new()?);
+            return Ok(windows.open_offscreen(options, appearance, renderer, scale_factor));
+        }
         let window = connection.open_window(handle, options, appearance)?;
         if connection.is_headless() {
             // Headless windows open in the requested state.

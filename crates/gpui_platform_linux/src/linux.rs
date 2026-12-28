@@ -43,6 +43,14 @@ pub fn current_platform(headless: bool) -> Rc<dyn gpui::Platform> {
     }
 }
 
+/// Returns a headless platform whose windows render off screen at `scale_factor`.
+///
+/// It needs no display server. Read a window's frames with `gpui::Window::render_to_image`.
+#[cfg(feature = "headless-renderer")]
+pub fn offscreen_platform(scale_factor: f32) -> Rc<dyn gpui::Platform> {
+    Rc::new(LinuxPlatform::offscreen(scale_factor))
+}
+
 /// Returns a platform for `gpui::VisualTestAppContext`, already connected to a display server.
 ///
 /// # Panics
