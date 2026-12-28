@@ -1328,6 +1328,9 @@ pub struct Window {
     focus_lost_path: SmallVec<[FocusId; 8]>,
     default_prevented: bool,
     mouse_position: Point<Pixels>,
+    /// The pointer has left the window, or has not entered it yet, so
+    /// `mouse_position` is not over anything.
+    pointer_outside: bool,
     mouse_hit_test: HitTest,
     modifiers: Modifiers,
     capslock: Capslock,
@@ -2499,6 +2502,7 @@ impl Window {
             focus_lost_path: SmallVec::new(),
             default_prevented: true,
             mouse_position,
+            pointer_outside: !hovered.get(),
             mouse_hit_test: HitTest::default(),
             modifiers,
             capslock,
@@ -4048,7 +4052,7 @@ impl Window {
             .records
             .reconcile_native_view_hitboxes(&kept)
         {
-            self.mouse_hit_test = self.rendered_frame.hit_test(self.mouse_position);
+            self.mouse_hit_test = self.pointer_hit_test();
         }
 
         self.invalidator.set_phase(DrawPhase::Focus);
@@ -4288,7 +4292,7 @@ impl Window {
         self.prepaint_deferred_draws(overlay_deferred_start, cx);
 
         self.rendered_frame.records.prepare_native_view_hitboxes();
-        self.mouse_hit_test = self.rendered_frame.hit_test(self.mouse_position);
+        self.mouse_hit_test = self.pointer_hit_test();
 
         // Now actually paint the elements.
         #[cfg(feature = "profiler")]
@@ -6633,6 +6637,18 @@ impl Window {
             | PlatformInput::KeyUp(_) => event,
         };
 
+        match &event {
+            // A held press keeps the pointer, so drags leaving the window stay.
+            PlatformInput::MouseExited(exit) => {
+                self.pointer_outside = exit.pressed_button.is_none();
+            }
+            PlatformInput::KeyDown(_)
+            | PlatformInput::KeyUp(_)
+            | PlatformInput::ModifiersChanged(_)
+            | PlatformInput::MousePressure(_) => {}
+            _ => self.pointer_outside = false,
+        }
+
         self.pending_modifier.saw_other_input |= match &event {
             PlatformInput::MouseMove(event) => event.pressed_button.is_some(),
             PlatformInput::MouseDown(_)
@@ -6850,8 +6866,18 @@ impl Window {
         });
     }
 
+    /// What is under the pointer in the last frame: nothing while the pointer
+    /// is outside the window, unless a press is being held.
+    fn pointer_hit_test(&self) -> HitTest {
+        if self.pointer_outside {
+            HitTest::default()
+        } else {
+            self.rendered_frame.hit_test(self.mouse_position)
+        }
+    }
+
     fn dispatch_mouse_event(&mut self, event: &dyn Any, cx: &mut App) {
-        self.mouse_hit_test = self.rendered_frame.hit_test(self.mouse_position());
+        self.mouse_hit_test = self.pointer_hit_test();
 
         #[cfg(any(feature = "inspector", debug_assertions))]
         if self.is_inspector_picking(cx) {
@@ -8321,7 +8347,7 @@ impl Window {
         self.with_absolute_element_offset(origin, |window| element.prepaint(window, cx));
         self.prepaint_deferred_draws(0, cx);
         self.rendered_frame.records.prepare_native_view_hitboxes();
-        self.mouse_hit_test = self.rendered_frame.hit_test(self.mouse_position);
+        self.mouse_hit_test = self.pointer_hit_test();
 
         self.invalidator.set_phase(DrawPhase::Paint);
         self.rendered_frame.scene.clear();
@@ -8923,6 +8949,45 @@ mod tests {
         WindowBounds, WindowOptions, canvas, div, hsla, point, prelude::FluentBuilder as _, px,
         size,
     };
+
+    #[gpui::test]
+    fn nothing_is_hovered_while_the_pointer_is_outside(cx: &mut TestAppContext) {
+        struct Hovers(std::rc::Rc<std::cell::RefCell<Vec<bool>>>);
+        impl Render for Hovers {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let seen = self.0.clone();
+                div()
+                    .id("corner")
+                    .size(px(50.))
+                    .on_hover(move |hovered, _, _| seen.borrow_mut().push(*hovered))
+            }
+        }
+
+        let seen = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let (_, mut cx) = cx.add_window_view({
+            let seen = seen.clone();
+            move |_, _| Hovers(seen)
+        });
+        let redraw = |cx: &mut crate::VisualTestContext| {
+            cx.update(|window, _| window.refresh());
+            cx.run_until_parked();
+        };
+
+        // The element covers the position an untouched window reports.
+        redraw(&mut cx);
+        assert!(seen.borrow().is_empty());
+
+        cx.simulate_mouse_move(point(px(10.), px(10.)), None, Default::default());
+        assert_eq!(*seen.borrow(), [true]);
+
+        cx.simulate_event(crate::MouseExitEvent {
+            position: point(px(10.), px(10.)),
+            pressed_button: None,
+            modifiers: Default::default(),
+        });
+        redraw(&mut cx);
+        assert_eq!(*seen.borrow(), [true, false]);
+    }
 
     #[gpui::test]
     fn borrowed_and_owned_element_state_share_a_slot(cx: &mut TestAppContext) {
