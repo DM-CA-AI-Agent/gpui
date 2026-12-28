@@ -171,6 +171,22 @@ fn set_ime_cursor_rectangle(
     );
 }
 
+fn ime_content_type(secure: bool) -> (ContentHint, ContentPurpose) {
+    if secure {
+        (
+            ContentHint::HiddenText | ContentHint::SensitiveData,
+            ContentPurpose::Password,
+        )
+    } else {
+        (ContentHint::None, ContentPurpose::Normal)
+    }
+}
+
+fn set_ime_content_type(text_input: &zwp_text_input_v3::ZwpTextInputV3, secure: bool) {
+    let (hint, purpose) = ime_content_type(secure);
+    text_input.set_content_type(hint, purpose);
+}
+
 fn update_ime_cursor_rectangle(
     text_input: &impl ImeCursorRectangleSink,
     last_ime_cursor_rectangle: &mut Option<ImeCursorRectangle>,
@@ -424,6 +440,8 @@ pub(crate) struct WaylandClientState {
     registrations: Vec<RegistrationToken>,
     common: Rc<RefCell<LinuxCommon>>,
     ime_enabled: Option<bool>,
+    /// Whether the focused text is a secret, so the input method must not learn it.
+    secure_input: bool,
 }
 
 struct DragState<DataOffer = wl_data_offer::WlDataOffer, Window = WaylandWindowStatePtr> {
@@ -785,7 +803,7 @@ impl WaylandClientStatePtr {
         };
 
         text_input.enable();
-        text_input.set_content_type(ContentHint::None, ContentPurpose::Normal);
+        set_ime_content_type(&text_input, state.secure_input);
         let mut cursor_rectangle = None;
         if let Some(window) = state.keyboard_focused_window.clone() {
             drop(state);
@@ -799,6 +817,21 @@ impl WaylandClientStatePtr {
         text_input.commit();
         state.last_ime_cursor_rectangle = cursor_rectangle;
         state.text_input = Some(text_input);
+    }
+
+    pub(super) fn set_secure_input(&self, secure: bool) {
+        let client = self.get_client();
+        let mut state = client.borrow_mut();
+        if state.secure_input == secure {
+            return;
+        }
+        state.secure_input = secure;
+        if state.ime_enabled == Some(true)
+            && let Some(text_input) = &state.text_input
+        {
+            set_ime_content_type(text_input, secure);
+            text_input.commit();
+        }
     }
 
     pub(super) fn disable_ime(&self) {
@@ -1229,6 +1262,7 @@ impl WaylandConnection {
             },
             registrations: Vec::new(),
             ime_enabled: None,
+            secure_input: false,
         }));
 
         // From here on, `Drop` removes whatever was registered if a later step fails.

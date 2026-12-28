@@ -40,9 +40,9 @@ use gpui::{
     AnyWindowHandle, Bounds, Capslock, Corners, Decorations, DevicePixels, ExternalDragPayload,
     FrameRequestSource, GpuSpecs, Modifiers, Pixels, PlatformAtlas, PlatformDisplay,
     PlatformFrameSignal, PlatformInput, PlatformInputHandler, PlatformWindow, Point, PromptButton,
-    PromptLevel, RequestFrameOptions, ResizeEdge, Scene, Size, Tiling, WindowAppearance,
-    WindowBackgroundAppearance, WindowBounds, WindowControls, WindowDecorations, WindowKind,
-    WindowParams, WindowVisibility,
+    PromptLevel, RequestFrameOptions, ResizeEdge, Scene, Size, TextInputConfiguration, Tiling,
+    WindowAppearance, WindowBackgroundAppearance, WindowBounds, WindowControls, WindowDecorations,
+    WindowKind, WindowParams, WindowVisibility,
     layer_shell::{Anchor, LayerShellNotSupportedError},
     popup::PopupOptions,
     px, size,
@@ -103,6 +103,7 @@ struct InProgressConfigure {
 }
 
 pub(super) struct WaylandWindowState {
+    secure_input: bool,
     surface_state: WaylandSurfaceState,
     parent: Option<WaylandWindowStatePtr>,
     /// Child surfaces mapped to whether they block this window's input (dialogs
@@ -680,6 +681,7 @@ impl WaylandWindowState {
             bounds,
             scale: 1.0,
             input_handler: None,
+            secure_input: false,
             decorations: WindowDecorations::Client,
             background_appearance: WindowBackgroundAppearance::Opaque,
             fullscreen: false,
@@ -1095,6 +1097,8 @@ impl WaylandWindowStatePtr {
             return;
         }
         let client = state.client.clone();
+        // Before `enable_ime`, so a password field is never announced as plain text.
+        client.set_secure_input(state.secure_input);
         let ime_enabled = if let Some(mut input_handler) = state.input_handler.take() {
             drop(state);
             let accepts_text_input = input_handler.query_accepts_text_input();
@@ -2281,6 +2285,16 @@ impl PlatformWindow for WaylandWindow {
             state.client_corner_radii = radii;
             update_window(state);
             self.0.request_redraw();
+        }
+    }
+
+    fn set_text_input_configuration(&mut self, configuration: TextInputConfiguration) {
+        let mut state = self.borrow_mut();
+        state.secure_input = configuration.secure;
+        if state.active {
+            let client = state.client.clone();
+            drop(state);
+            client.set_secure_input(configuration.secure);
         }
     }
 
