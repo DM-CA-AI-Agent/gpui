@@ -44,6 +44,9 @@ cfg_select! {
 #[expect(missing_docs)]
 pub mod layer_shell;
 
+#[cfg(all(any(target_os = "linux", target_os = "freebsd"), feature = "wayland"))]
+pub mod session_lock;
+
 mod headless;
 
 /// Types for configuring parent-anchored popup windows such as menus, dropdowns and tooltips.
@@ -447,6 +450,18 @@ pub trait Platform: 'static {
     fn activate(&self, ignoring_other_apps: bool);
 
     fn displays(&self) -> Vec<Rc<dyn PlatformDisplay>>;
+
+    #[cfg(all(any(target_os = "linux", target_os = "freebsd"), feature = "wayland"))]
+    fn lock_session(
+        &self,
+        _callback: Box<dyn FnMut(session_lock::SessionLockEvent)>,
+    ) -> Result<()> {
+        Err(session_lock::SessionLockNotSupportedError.into())
+    }
+    #[cfg(all(any(target_os = "linux", target_os = "freebsd"), feature = "wayland"))]
+    fn unlock_session(&self) -> Result<()> {
+        Err(session_lock::SessionLockNotSupportedError.into())
+    }
     fn primary_display(&self) -> Option<Rc<dyn PlatformDisplay>>;
     /// Registers the callback invoked when displays may have been added or
     /// removed, or a display's properties may have changed. GPUI rereads
@@ -3342,6 +3357,12 @@ pub enum WindowKind {
     /// docks, notifications or wallpapers.
     #[cfg(all(any(target_os = "linux", target_os = "freebsd"), feature = "wayland"))]
     LayerShell(layer_shell::LayerShellOptions),
+
+    /// A Wayland window shown on a display while the session is locked. It takes
+    /// the display's size, and needs [`WindowOptions::display_id`] and a lock
+    /// from [`App::lock_session`](crate::App::lock_session). See [`session_lock`].
+    #[cfg(all(any(target_os = "linux", target_os = "freebsd"), feature = "wayland"))]
+    SessionLock,
 
     /// A window that appears on top of its parent window and blocks interaction with it
     /// until the modal window is closed

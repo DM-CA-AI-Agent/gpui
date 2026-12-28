@@ -521,6 +521,11 @@ impl X11WindowState {
             return Err(PopupNotSupportedError.into());
         }
 
+        #[cfg(feature = "wayland")]
+        if params.kind == WindowKind::SessionLock {
+            return Err(gpui::session_lock::SessionLockNotSupportedError.into());
+        }
+
         let x_screen_index = params
             .display_id
             .map_or(x_main_screen_index, |did| u64::from(did) as usize);

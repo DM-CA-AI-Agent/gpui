@@ -47,6 +47,9 @@ use wayland_client::{
 use wayland_protocols::ext::background_effect::v1::client::{
     ext_background_effect_manager_v1, ext_background_effect_surface_v1,
 };
+use wayland_protocols::ext::session_lock::v1::client::{
+    ext_session_lock_manager_v1, ext_session_lock_surface_v1, ext_session_lock_v1,
+};
 use wayland_protocols::wp::pointer_gestures::zv1::client::{
     zwp_pointer_gesture_pinch_v1, zwp_pointer_gestures_v1,
 };
@@ -105,6 +108,7 @@ use crate::linux::{
     },
     xdg_desktop_portal::{Event as XDPEvent, XDPEventSource},
 };
+use gpui::session_lock::{SessionLockEvent, SessionLockNotSupportedError};
 use gpui::{
     AnyWindowHandle, Bounds, Capslock, CursorStyle, DevicePixels, ExternalDragPayload,
     FileDragPaths, FileDropEvent, ForegroundExecutor, GraphicalEnvironment, KeyDownEvent,
@@ -276,6 +280,7 @@ pub(crate) struct Globals {
         Option<wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1>,
     pub(super) decoration_manager: Option<zxdg_decoration_manager_v1::ZxdgDecorationManagerV1>,
     pub(super) layer_shell: Option<zwlr_layer_shell_v1::ZwlrLayerShellV1>,
+    session_lock_manager: Option<ext_session_lock_manager_v1::ExtSessionLockManagerV1>,
     pub(super) kde_blur_manager: Option<org_kde_kwin_blur_manager::OrgKdeKwinBlurManager>,
     pub(super) background_effects_manager:
         Option<ext_background_effect_manager_v1::ExtBackgroundEffectManagerV1>,
@@ -328,6 +333,7 @@ impl Globals {
             fractional_scale_manager: globals.bind(&qh, 1..=1, ()).ok(),
             decoration_manager: globals.bind(&qh, 1..=1, ()).ok(),
             layer_shell: globals.bind(&qh, 1..=5, ()).ok(),
+            session_lock_manager: globals.bind(&qh, 1..=1, ()).ok(),
             kde_blur_manager: globals.bind(&qh, 1..=1, ()).ok(),
             background_effects_manager: globals.bind(&qh, 1..=1, ()).ok(),
             text_input_manager: globals.bind(&qh, 1..=1, ()).ok(),
@@ -377,7 +383,16 @@ pub(crate) struct Output {
     pub(super) refresh_interval: Option<Duration>,
 }
 
+/// The lock on the session, from the request for it until it ends.
+struct SessionLock {
+    lock: ext_session_lock_v1::ExtSessionLockV1,
+    locked: bool,
+}
+
 pub(crate) struct WaylandClientState {
+    connection: Connection,
+    session_lock: Option<SessionLock>,
+    session_lock_callback: Option<Box<dyn FnMut(SessionLockEvent)>>,
     serial_tracker: SerialTracker,
     globals: Globals,
     pub(super) gpu_context: GpuContext,
@@ -1189,6 +1204,9 @@ impl WaylandConnection {
         let cursor = Cursor::new(&conn, &globals, 24);
 
         let state = Rc::new(RefCell::new(WaylandClientState {
+            connection: conn.clone(),
+            session_lock: None,
+            session_lock_callback: None,
             serial_tracker: SerialTracker::new(),
             globals,
             gpu_context,
@@ -1458,6 +1476,7 @@ impl WaylandConnection {
                 });
                 (Some(parent), popup_grab.flatten())
             }
+            WindowKind::SessionLock => (None, None),
             _ => (state.keyboard_focused_window.clone(), None),
         };
 
@@ -1469,6 +1488,26 @@ impl WaylandConnection {
                 .find(|(id, _)| id.protocol_id() as u64 == target_protocol_id)
                 .map(|(_, output)| output.clone())
         });
+
+        let session_lock = if params.kind == WindowKind::SessionLock {
+            let Some(session_lock) = &state.session_lock else {
+                anyhow::bail!("the session is not being locked; call `lock_session` first");
+            };
+            let Some(output) = &target_output else {
+                anyhow::bail!("a session lock window needs the id of a connected display");
+            };
+            // A second lock surface for an output is a fatal protocol error.
+            if state
+                .windows
+                .values()
+                .any(|window| window.session_lock_output() == Some(output.id()))
+            {
+                anyhow::bail!("this display already has a session lock window");
+            }
+            Some(session_lock.lock.clone())
+        } else {
+            None
+        };
 
         let appearance = state.common.borrow().appearance;
         let compositor_gpu = state.compositor_gpu.take();
@@ -1484,6 +1523,7 @@ impl WaylandConnection {
             parent,
             popup_grab,
             target_output,
+            session_lock,
         )?;
 
         if window.0.toplevel().is_some() {
@@ -1492,6 +1532,45 @@ impl WaylandConnection {
         state.windows.insert(surface_id, window.0.clone());
 
         Ok(Box::new(window))
+    }
+
+    pub(crate) fn lock_session(
+        &self,
+        callback: Box<dyn FnMut(SessionLockEvent)>,
+    ) -> anyhow::Result<()> {
+        let mut state = self.0.borrow_mut();
+        anyhow::ensure!(
+            state.session_lock.is_none(),
+            "the session is already being locked"
+        );
+        let Some(manager) = &state.globals.session_lock_manager else {
+            return Err(SessionLockNotSupportedError.into());
+        };
+        let lock = manager.lock(&state.globals.qh, ());
+        state.session_lock = Some(SessionLock {
+            lock,
+            locked: false,
+        });
+        state.session_lock_callback = Some(callback);
+        Ok(())
+    }
+
+    pub(crate) fn unlock_session(&self) -> anyhow::Result<()> {
+        let connection = {
+            let mut state = self.0.borrow_mut();
+            // Unlocking before the `locked` event is a fatal protocol error.
+            let Some(session_lock) = state.session_lock.take_if(|lock| lock.locked) else {
+                anyhow::bail!("the session is not locked");
+            };
+            session_lock.lock.unlock_and_destroy();
+            state.connection.clone()
+        };
+        // The compositor has to have the request before this process may exit,
+        // or the session stays locked.
+        connection
+            .roundtrip()
+            .context("failed to tell the compositor to unlock the session")?;
+        Ok(())
     }
 
     pub(crate) fn set_cursor_style(&self, style: CursorStyle) {
@@ -1828,6 +1907,7 @@ impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for WaylandClientStat
 }
 
 delegate_noop!(WaylandClientStatePtr: ignore xdg_activation_v1::XdgActivationV1);
+delegate_noop!(WaylandClientStatePtr: ignore ext_session_lock_manager_v1::ExtSessionLockManagerV1);
 delegate_noop!(WaylandClientStatePtr: ignore xdg_system_bell_v1::XdgSystemBellV1);
 delegate_noop!(WaylandClientStatePtr: ignore wl_compositor::WlCompositor);
 delegate_noop!(WaylandClientStatePtr: ignore wp_cursor_shape_device_v1::WpCursorShapeDeviceV1);
@@ -2032,6 +2112,75 @@ impl Dispatch<zwlr_layer_surface_v1::ZwlrLayerSurfaceV1, ObjectId> for WaylandCl
             // Close logic will be handled in drop_window()
             window.close();
         }
+    }
+}
+
+impl Dispatch<ext_session_lock_v1::ExtSessionLockV1, ()> for WaylandClientStatePtr {
+    fn event(
+        this: &mut Self,
+        lock: &ext_session_lock_v1::ExtSessionLockV1,
+        event: <ext_session_lock_v1::ExtSessionLockV1 as Proxy>::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        let client = this.get_client();
+        let mut state = client.borrow_mut();
+        let Some(session_lock) = state
+            .session_lock
+            .as_mut()
+            .filter(|session_lock| session_lock.lock == *lock)
+        else {
+            return;
+        };
+        let event = match event {
+            ext_session_lock_v1::Event::Locked => {
+                session_lock.locked = true;
+                SessionLockEvent::Locked
+            }
+            ext_session_lock_v1::Event::Finished => {
+                // A lock which was never granted is only to be destroyed. One
+                // which was stays, for the app to release with `unlock_session`.
+                if !session_lock.locked {
+                    lock.destroy();
+                    state.session_lock = None;
+                }
+                SessionLockEvent::Finished
+            }
+            _ => return,
+        };
+        // The callback re-enters GPUI, which borrows the client.
+        let Some(mut callback) = state.session_lock_callback.take() else {
+            return;
+        };
+        drop(state);
+        callback(event);
+        client
+            .borrow_mut()
+            .session_lock_callback
+            .get_or_insert(callback);
+    }
+}
+
+impl Dispatch<ext_session_lock_surface_v1::ExtSessionLockSurfaceV1, ObjectId>
+    for WaylandClientStatePtr
+{
+    fn event(
+        this: &mut Self,
+        _: &ext_session_lock_surface_v1::ExtSessionLockSurfaceV1,
+        event: <ext_session_lock_surface_v1::ExtSessionLockSurfaceV1 as Proxy>::Event,
+        surface_id: &ObjectId,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        let client = this.get_client();
+        let mut state = client.borrow_mut();
+        let Some(window) = get_window(&mut state, surface_id) else {
+            return;
+        };
+
+        drop(state);
+        window.handle_session_lock_surface_event(event);
     }
 }
 

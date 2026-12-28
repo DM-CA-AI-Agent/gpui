@@ -27,6 +27,8 @@ use xkbcommon::xkb::{self, Keycode, Keysym, State};
 use crate::linux::{
     Backend, DisplayConnection, LinuxDispatcher, PriorityQueueCalloopReceiver, select_backend,
 };
+#[cfg(feature = "wayland")]
+use gpui::session_lock::SessionLockEvent;
 use gpui::{
     ActivityGuard, AnyWindowHandle, ClipboardImagePreferences, ClipboardItem, ClipboardKind,
     CursorStyle, ForegroundExecutor, GraphicalEnvironment, HeadlessWindows, PathPromptOptions,
@@ -786,6 +788,16 @@ impl Platform for LinuxPlatform {
 
     fn displays(&self) -> Vec<Rc<dyn PlatformDisplay>> {
         self.connection.borrow().displays()
+    }
+
+    #[cfg(feature = "wayland")]
+    fn lock_session(&self, callback: Box<dyn FnMut(SessionLockEvent)>) -> anyhow::Result<()> {
+        self.connection.borrow().lock_session(callback)
+    }
+
+    #[cfg(feature = "wayland")]
+    fn unlock_session(&self) -> anyhow::Result<()> {
+        self.connection.borrow().unlock_session()
     }
 
     fn on_displays_changed(&self, callback: Box<dyn FnMut()>) {

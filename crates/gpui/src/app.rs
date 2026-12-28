@@ -1343,6 +1343,28 @@ impl App {
         &self.keyboard_mapper
     }
 
+    /// Asks the compositor to lock the session, and calls `on_event` as it
+    /// answers. See [`crate::session_lock`] for what to do next.
+    #[cfg(all(any(target_os = "linux", target_os = "freebsd"), feature = "wayland"))]
+    pub fn lock_session(
+        &mut self,
+        mut on_event: impl FnMut(crate::session_lock::SessionLockEvent, &mut App) + 'static,
+    ) -> anyhow::Result<()> {
+        let app = self.to_async();
+        self.platform.lock_session(Box::new(move |event| {
+            // The event comes from the platform's event loop, between updates.
+            app.try_update(|cx| on_event(event, cx)).log_err();
+        }))
+    }
+
+    /// Unlocks a session locked by [`App::lock_session`], and returns once the
+    /// compositor has been told. Only call this once the user has proved who
+    /// they are.
+    #[cfg(all(any(target_os = "linux", target_os = "freebsd"), feature = "wayland"))]
+    pub fn unlock_session(&self) -> anyhow::Result<()> {
+        self.platform.unlock_session()
+    }
+
     /// Invokes a handler when the current keyboard layout changes
     pub fn on_keyboard_layout_change<F>(&self, mut callback: F) -> Subscription
     where

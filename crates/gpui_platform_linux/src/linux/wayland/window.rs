@@ -19,6 +19,9 @@ use wayland_client::{
     protocol::{wl_callback, wl_output, wl_seat, wl_surface},
 };
 use wayland_protocols::ext::background_effect::v1::client::ext_background_effect_surface_v1;
+use wayland_protocols::ext::session_lock::v1::client::{
+    ext_session_lock_surface_v1, ext_session_lock_v1,
+};
 use wayland_protocols::wp::viewporter::client::wp_viewport;
 use wayland_protocols::xdg::decoration::zv1::client::zxdg_toplevel_decoration_v1;
 use wayland_protocols::xdg::shell::client::xdg_popup;
@@ -153,6 +156,10 @@ pub(super) enum WaylandSurfaceState {
     Xdg(WaylandXdgSurfaceState),
     LayerShell(WaylandLayerSurfaceState),
     Popup(WaylandPopupSurfaceState),
+    SessionLock {
+        lock_surface: ext_session_lock_surface_v1::ExtSessionLockSurfaceV1,
+        output: ObjectId,
+    },
 }
 
 impl WaylandSurfaceState {
@@ -163,7 +170,20 @@ impl WaylandSurfaceState {
         parent: Option<WaylandWindowStatePtr>,
         popup_grab: Option<(u32, wl_seat::WlSeat)>,
         target_output: Option<wl_output::WlOutput>,
+        session_lock: Option<ext_session_lock_v1::ExtSessionLockV1>,
     ) -> anyhow::Result<Self> {
+        if params.kind == WindowKind::SessionLock {
+            let (Some(session_lock), Some(output)) = (session_lock, target_output) else {
+                anyhow::bail!("a session lock window needs a lock and a display");
+            };
+            let lock_surface =
+                session_lock.get_lock_surface(surface, &output, &globals.qh, surface.id());
+            return Ok(WaylandSurfaceState::SessionLock {
+                lock_surface,
+                output: output.id(),
+            });
+        }
+
         // For layer_shell windows, create a layer surface instead of an xdg surface
         if let WindowKind::LayerShell(options) = &params.kind {
             let Some(layer_shell) = globals.layer_shell.as_ref() else {
@@ -214,6 +234,10 @@ impl WaylandSurfaceState {
             let Some(parent) = parent.as_ref() else {
                 return Err(anyhow::anyhow!("popup parent window not found"));
             };
+            // Nothing can be a popup of a lock surface.
+            if parent.session_lock_output().is_some() {
+                return Err(gpui::popup::PopupNotSupportedError.into());
+            }
 
             let positioner = build_popup_positioner(
                 globals,
@@ -443,6 +467,9 @@ impl WaylandSurfaceState {
             WaylandSurfaceState::Popup(WaylandPopupSurfaceState { xdg_surface, .. }) => {
                 xdg_surface.ack_configure(serial);
             }
+            WaylandSurfaceState::SessionLock { lock_surface, .. } => {
+                lock_surface.ack_configure(serial);
+            }
         }
     }
 
@@ -470,7 +497,7 @@ impl WaylandSurfaceState {
             WaylandSurfaceState::Popup(WaylandPopupSurfaceState { xdg_surface, .. }) => {
                 Some(xdg_surface)
             }
-            WaylandSurfaceState::LayerShell(_) => None,
+            WaylandSurfaceState::LayerShell(_) | WaylandSurfaceState::SessionLock { .. } => None,
         }
     }
 
@@ -491,6 +518,7 @@ impl WaylandSurfaceState {
             }
             // The layer-shell requested size is independent of the configured drawable size.
             WaylandSurfaceState::LayerShell(_) => {}
+            WaylandSurfaceState::SessionLock { .. } => {}
             WaylandSurfaceState::Popup(WaylandPopupSurfaceState { xdg_surface, .. }) => {
                 xdg_surface.set_window_geometry(x, y, width, height);
             }
@@ -594,6 +622,9 @@ impl WaylandSurfaceState {
                 // Role object before its xdg_surface, as with the toplevel above.
                 xdg_popup.destroy();
                 xdg_surface.destroy();
+            }
+            WaylandSurfaceState::SessionLock { lock_surface, .. } => {
+                lock_surface.destroy();
             }
         }
     }
@@ -869,6 +900,7 @@ impl WaylandWindow {
         parent: Option<WaylandWindowStatePtr>,
         popup_grab: Option<(u32, wl_seat::WlSeat)>,
         target_output: Option<wl_output::WlOutput>,
+        session_lock: Option<ext_session_lock_v1::ExtSessionLockV1>,
     ) -> anyhow::Result<(Self, ObjectId)> {
         let surface = globals.compositor.create_surface(&globals.qh, ());
         let surface_state = WaylandSurfaceState::new(
@@ -878,6 +910,7 @@ impl WaylandWindow {
             parent.clone(),
             popup_grab,
             target_output,
+            session_lock,
         )?;
 
         if let Some(fractional_scale_manager) = globals.fractional_scale_manager.as_ref() {
@@ -909,8 +942,11 @@ impl WaylandWindow {
             frame_ping,
         });
 
-        // Kick things off
-        surface.commit();
+        // Kick things off. A lock surface is configured without this, and
+        // committing it before its first buffer is a protocol error.
+        if !this.0.is_session_lock() {
+            surface.commit();
+        }
 
         Ok((this, surface.id()))
     }
@@ -919,6 +955,41 @@ impl WaylandWindow {
 impl WaylandWindowStatePtr {
     pub(crate) fn handle(&self) -> AnyWindowHandle {
         self.state.borrow().handle
+    }
+
+    fn is_session_lock(&self) -> bool {
+        self.session_lock_output().is_some()
+    }
+
+    /// The output this window locks, if it is a session lock window.
+    pub(crate) fn session_lock_output(&self) -> Option<ObjectId> {
+        match &self.state.borrow().surface_state {
+            WaylandSurfaceState::SessionLock { output, .. } => Some(output.clone()),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn handle_session_lock_surface_event(
+        &self,
+        event: ext_session_lock_surface_v1::Event,
+    ) {
+        if let ext_session_lock_surface_v1::Event::Configure {
+            serial,
+            width,
+            height,
+        } = event
+        {
+            self.state.borrow_mut().in_progress_configure = Some(InProgressConfigure {
+                size: Some(size(px(width.max(1) as f32), px(height.max(1) as f32))),
+                fullscreen: true,
+                maximized: false,
+                resizing: false,
+                visibility: WindowVisibility::Visible,
+                tiling: Tiling::default(),
+            });
+            // Acknowledge and draw as for an xdg_surface.
+            self.handle_xdg_surface_event(xdg_surface::Event::Configure { serial });
+        }
     }
 
     pub(crate) fn surface(&self) -> wl_surface::WlSurface {
@@ -1760,6 +1831,11 @@ impl PlatformWindow for WaylandWindow {
             return;
         }
 
+        // The compositor alone sizes a lock surface.
+        if matches!(state.surface_state, WaylandSurfaceState::SessionLock { .. }) {
+            return;
+        }
+
         let state_ptr = self.0.clone();
 
         // A popup's placement is the compositor's, so a resize re-runs the positioner and the
@@ -2205,6 +2281,10 @@ impl PlatformWindow for WaylandWindow {
 
     fn set_input_region(&self, region: Option<&[Bounds<Pixels>]>) {
         let state = self.borrow();
+        // A lock surface takes all of its display's input.
+        if matches!(state.surface_state, WaylandSurfaceState::SessionLock { .. }) {
+            return;
+        }
         match region {
             // No region means the whole surface receives input.
             None => state.surface.set_input_region(None),
