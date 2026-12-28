@@ -3220,6 +3220,18 @@ impl Window {
             .render_to_image(&self.rendered_frame.scene)
     }
 
+    /// Sets the logical size and scale factor of an offscreen window before the next
+    /// [`Self::draw`], for hosts that embed GPUI and draw its windows themselves.
+    ///
+    /// Unlike [`Self::resize`], the change takes effect before this returns.
+    #[cfg(any(test, feature = "headless-renderer"))]
+    pub fn set_offscreen_surface(&mut self, size: Size<Pixels>, scale_factor: f32, cx: &mut App) {
+        self.platform_window
+            .set_offscreen_scale_factor(scale_factor);
+        self.platform_window.resize(size);
+        self.bounds_changed(cx);
+    }
+
     /// Redraws pending changes before capturing the scene of an offscreen window.
     #[cfg(any(test, feature = "test-support"))]
     pub fn capture_screenshot(&mut self, cx: &mut App) -> anyhow::Result<crate::BgraImage> {

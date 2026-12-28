@@ -1716,6 +1716,11 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
         anyhow::bail!("render_to_image not implemented for this platform")
     }
 
+    /// Changes how many device pixels an offscreen window renders per logical pixel.
+    /// Has no effect on windows a display server shows.
+    #[cfg(any(test, feature = "headless-renderer"))]
+    fn set_offscreen_scale_factor(&self, _scale_factor: f32) {}
+
     // endregion: Testing
 }
 

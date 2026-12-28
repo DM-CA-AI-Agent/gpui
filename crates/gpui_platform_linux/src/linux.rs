@@ -51,6 +51,9 @@ pub fn offscreen_platform(scale_factor: f32) -> Rc<dyn gpui::Platform> {
     Rc::new(LinuxPlatform::offscreen(scale_factor))
 }
 
+#[cfg(feature = "headless-renderer")]
+pub use platform::EmbeddedPlatform;
+
 /// Returns a platform for `gpui::VisualTestAppContext`, already connected to a display server.
 ///
 /// # Panics

@@ -62,7 +62,7 @@ impl HeadlessWindows {
         window.sprite_atlas = renderer.sprite_atlas();
         window.offscreen = Some(Offscreen {
             renderer: RefCell::new(renderer),
-            scale_factor,
+            scale_factor: std::cell::Cell::new(scale_factor),
         });
         Box::new(window)
     }
@@ -115,7 +115,7 @@ struct HeadlessWindow {
 #[cfg(any(test, feature = "headless-renderer"))]
 struct Offscreen {
     renderer: RefCell<Box<dyn PlatformHeadlessRenderer>>,
-    scale_factor: f32,
+    scale_factor: std::cell::Cell<f32>,
 }
 
 struct HeadlessWindowState {
@@ -288,7 +288,7 @@ impl PlatformWindow for HeadlessWindow {
     fn scale_factor(&self) -> f32 {
         #[cfg(any(test, feature = "headless-renderer"))]
         if let Some(offscreen) = &self.offscreen {
-            return offscreen.scale_factor;
+            return offscreen.scale_factor.get();
         }
         1.0
     }
@@ -298,11 +298,20 @@ impl PlatformWindow for HeadlessWindow {
         let Some(offscreen) = &self.offscreen else {
             anyhow::bail!("this headless window has no renderer");
         };
-        let size = self.content_size().to_device_pixels(offscreen.scale_factor);
+        let size = self
+            .content_size()
+            .to_device_pixels(offscreen.scale_factor.get());
         offscreen
             .renderer
             .borrow_mut()
             .render_scene_to_image(scene, size)
+    }
+
+    #[cfg(any(test, feature = "headless-renderer"))]
+    fn set_offscreen_scale_factor(&self, scale_factor: f32) {
+        if let Some(offscreen) = &self.offscreen {
+            offscreen.scale_factor.set(scale_factor);
+        }
     }
 
     fn appearance(&self) -> WindowAppearance {
