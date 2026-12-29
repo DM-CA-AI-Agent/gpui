@@ -2520,6 +2520,8 @@ pub struct WgpuHeadlessRenderer {
     context: WgpuContext,
     core: WgpuRendererCore,
     render_target: Option<OffscreenRenderTarget>,
+    /// What a frame starts as: black, or nothing when drawing something see through.
+    clear_color: wgpu::Color,
     observed_error_generation: u64,
     /// `None` when the device supports neither timestamp nor pipeline statistics queries.
     #[cfg(feature = "bench-support")]
@@ -2741,6 +2743,22 @@ impl QueryPool {
 #[cfg(all(not(target_family = "wasm"), any(test, feature = "headless-renderer")))]
 impl WgpuHeadlessRenderer {
     pub fn new() -> anyhow::Result<Self> {
+        Self::with_alpha_mode(wgpu::CompositeAlphaMode::Opaque, wgpu::Color::BLACK)
+    }
+
+    /// Creates a renderer whose images keep what a scene leaves uncovered transparent.
+    /// Their pixels have premultiplied alpha.
+    pub fn new_transparent() -> anyhow::Result<Self> {
+        Self::with_alpha_mode(
+            wgpu::CompositeAlphaMode::PreMultiplied,
+            wgpu::Color::TRANSPARENT,
+        )
+    }
+
+    fn with_alpha_mode(
+        alpha_mode: wgpu::CompositeAlphaMode,
+        clear_color: wgpu::Color,
+    ) -> anyhow::Result<Self> {
         let (context, target_format) = WgpuContext::new_headless()?;
         // The device may be shared with earlier renderers; observe only errors raised from
         // here on, including any while this renderer builds its pipelines.
@@ -2748,17 +2766,13 @@ impl WgpuHeadlessRenderer {
         #[cfg(feature = "bench-support")]
         let gpu_frame_profiler = GpuFrameProfiler::new(&context.device, &context.queue);
         let atlas = Rc::new(WgpuAtlas::from_context(&context));
-        let core = WgpuRendererCore::new(
-            &context,
-            atlas,
-            target_format,
-            wgpu::CompositeAlphaMode::Opaque,
-        );
+        let core = WgpuRendererCore::new(&context, atlas, target_format, alpha_mode);
 
         Ok(Self {
             context,
             core,
             render_target: None,
+            clear_color,
             observed_error_generation,
             #[cfg(feature = "bench-support")]
             gpu_frame_profiler,
@@ -2835,7 +2849,7 @@ impl WgpuHeadlessRenderer {
         };
         let result = self
             .core
-            .render_frame(scene, &view, size, wgpu::Color::BLACK, queries);
+            .render_frame(scene, &view, size, self.clear_color, queries);
         #[cfg(feature = "bench-support")]
         if result.is_err() && recorded_frame {
             if let Some(profiler) = &mut self.gpu_frame_profiler {

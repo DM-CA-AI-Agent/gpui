@@ -44,6 +44,9 @@ cfg_select! {
 #[expect(missing_docs)]
 pub mod layer_shell;
 
+#[cfg(all(any(target_os = "linux", target_os = "freebsd"), feature = "wayland"))]
+pub mod session_lock;
+
 mod headless;
 
 /// Types for configuring parent-anchored popup windows such as menus, dropdowns and tooltips.
@@ -447,6 +450,18 @@ pub trait Platform: 'static {
     fn activate(&self, ignoring_other_apps: bool);
 
     fn displays(&self) -> Vec<Rc<dyn PlatformDisplay>>;
+
+    #[cfg(all(any(target_os = "linux", target_os = "freebsd"), feature = "wayland"))]
+    fn lock_session(
+        &self,
+        _callback: Box<dyn FnMut(session_lock::SessionLockEvent)>,
+    ) -> Result<()> {
+        Err(session_lock::SessionLockNotSupportedError.into())
+    }
+    #[cfg(all(any(target_os = "linux", target_os = "freebsd"), feature = "wayland"))]
+    fn unlock_session(&self) -> Result<()> {
+        Err(session_lock::SessionLockNotSupportedError.into())
+    }
     fn primary_display(&self) -> Option<Rc<dyn PlatformDisplay>>;
     /// Registers the callback invoked when displays may have been added or
     /// removed, or a display's properties may have changed. GPUI rereads
@@ -1416,8 +1431,19 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
         answers: &[PromptButton],
     ) -> Option<oneshot::Receiver<usize>>;
     fn activate(&self);
+    /// Asks for a token another application can use to take focus, where the
+    /// platform has such a thing. See [`crate::Window::request_activation_token`].
+    fn activation_token(&self) -> Option<oneshot::Receiver<String>> {
+        None
+    }
     /// Requests that the operating system draw attention to this window.
     fn request_attention(&self) {}
+    /// Asks the compositor to send its own shortcuts to this window while it
+    /// is focused, or gives them back.
+    fn set_inhibit_system_shortcuts(&self, _inhibit: bool) {}
+    /// Makes this window a child of another program's window, named by the
+    /// handle that program exported.
+    fn set_foreign_parent(&self, _handle: &str) {}
     fn is_active(&self) -> bool;
     /// The current [`WindowVisibility`]. Read once when the window is created;
     /// afterwards changes arrive through [`Self::on_visibility_change`].
@@ -1691,10 +1717,15 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     /// Renders the given scene to a texture and returns the pixel data as a BGRA image.
     /// This does not present the frame to screen - useful for visual testing where we want
     /// to capture what would be rendered without displaying it or requiring the window to be visible.
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(any(test, feature = "headless-renderer"))]
     fn render_to_image(&self, _scene: &Scene) -> Result<crate::BgraImage> {
         anyhow::bail!("render_to_image not implemented for this platform")
     }
+
+    /// Changes how many device pixels an offscreen window renders per logical pixel.
+    /// Has no effect on windows a display server shows.
+    #[cfg(any(test, feature = "headless-renderer"))]
+    fn set_offscreen_scale_factor(&self, _scale_factor: f32) {}
 
     // endregion: Testing
 }
@@ -3020,6 +3051,9 @@ pub struct TextInputConfiguration {
     pub suggestions: bool,
     /// The action advertised on a software keyboard's confirm ("enter") key.
     pub input_action: TextInputAction,
+    /// Whether the text is a secret, such as a password. Input methods are asked
+    /// not to show, learn or predict it.
+    pub secure: bool,
 }
 
 /// Automatic capitalization applied by software keyboards.
@@ -3335,6 +3369,12 @@ pub enum WindowKind {
     #[cfg(all(any(target_os = "linux", target_os = "freebsd"), feature = "wayland"))]
     LayerShell(layer_shell::LayerShellOptions),
 
+    /// A Wayland window shown on a display while the session is locked. It takes
+    /// the display's size, and needs [`WindowOptions::display_id`] and a lock
+    /// from [`App::lock_session`](crate::App::lock_session). See [`session_lock`].
+    #[cfg(all(any(target_os = "linux", target_os = "freebsd"), feature = "wayland"))]
+    SessionLock,
+
     /// A window that appears on top of its parent window and blocks interaction with it
     /// until the modal window is closed
     Dialog,
@@ -3640,7 +3680,8 @@ pub enum ClipboardEntry {
     String(ClipboardString),
     /// An image entry
     Image(Image),
-    /// A file entry
+    /// A file entry. On Wayland it is offered to other programs as a list of
+    /// files, and as cut ones if a string entry beside it has the metadata `cut`.
     ExternalPaths(crate::ExternalPaths),
 }
 

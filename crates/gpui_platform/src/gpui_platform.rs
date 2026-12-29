@@ -31,6 +31,29 @@ pub fn headless() -> gpui::Application {
     gpui::Application::with_platform(current_platform(true))
 }
 
+/// Returns a headless app whose windows render into images, for drawing GPUI views inside
+/// another program such as a compositor. Linux, FreeBSD and illumos only.
+///
+/// Open windows as usual and read each frame with `gpui::Window::render_to_image`. Send input
+/// with [`gpui::Window::dispatch_event`]. [`gpui::Application::run`] blocks, so a host with its
+/// own event loop runs the app on a thread of its own.
+#[cfg(all(
+    feature = "headless-renderer",
+    any(target_os = "linux", target_os = "freebsd", target_os = "illumos"),
+    not(target_env = "ohos")
+))]
+pub fn offscreen(scale_factor: f32) -> gpui::Application {
+    gpui::Application::with_platform(gpui_platform_linux::offscreen_platform(scale_factor))
+}
+
+/// GPUI for a host that runs its own calloop event loop. See [`EmbeddedPlatform`].
+#[cfg(all(
+    feature = "headless-renderer",
+    any(target_os = "linux", target_os = "freebsd", target_os = "illumos"),
+    not(target_env = "ohos")
+))]
+pub use gpui_platform_linux::EmbeddedPlatform;
+
 /// Returns a Linux app that may switch among `allowed_modes`.
 ///
 /// It starts windowed in the process's own environment, or headless if that names no allowed

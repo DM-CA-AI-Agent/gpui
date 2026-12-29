@@ -9,6 +9,7 @@ use std::{
     },
     path::PathBuf,
     rc::{Rc, Weak},
+    sync::Mutex,
     time::{Duration, Instant},
 };
 
@@ -21,6 +22,7 @@ use calloop::{
 };
 use calloop_wayland_source::WaylandSource;
 use filedescriptor::Pipe;
+use futures::channel::oneshot;
 use gpui_util::{ResultExt as _, collections::FxHashMap};
 use http_client::Url;
 use smallvec::SmallVec;
@@ -39,11 +41,17 @@ use wayland_client::{
     Connection, Dispatch, Proxy, QueueHandle, delegate_noop,
     protocol::{
         wl_buffer, wl_compositor, wl_keyboard, wl_pointer, wl_registry, wl_seat, wl_shm,
-        wl_shm_pool, wl_surface,
+        wl_shm_pool, wl_surface, wl_touch,
     },
 };
 use wayland_protocols::ext::background_effect::v1::client::{
     ext_background_effect_manager_v1, ext_background_effect_surface_v1,
+};
+use wayland_protocols::ext::session_lock::v1::client::{
+    ext_session_lock_manager_v1, ext_session_lock_surface_v1, ext_session_lock_v1,
+};
+use wayland_protocols::wp::keyboard_shortcuts_inhibit::zv1::client::{
+    zwp_keyboard_shortcuts_inhibit_manager_v1, zwp_keyboard_shortcuts_inhibitor_v1,
 };
 use wayland_protocols::wp::pointer_gestures::zv1::client::{
     zwp_pointer_gesture_pinch_v1, zwp_pointer_gestures_v1,
@@ -66,6 +74,7 @@ use wayland_protocols::xdg::activation::v1::client::{xdg_activation_token_v1, xd
 use wayland_protocols::xdg::decoration::zv1::client::{
     zxdg_decoration_manager_v1, zxdg_toplevel_decoration_v1,
 };
+use wayland_protocols::xdg::foreign::zv2::client::{zxdg_imported_v2, zxdg_importer_v2};
 use wayland_protocols::xdg::shell::client::{
     xdg_popup, xdg_positioner, xdg_surface, xdg_toplevel, xdg_wm_base,
 };
@@ -103,14 +112,15 @@ use crate::linux::{
     },
     xdg_desktop_portal::{Event as XDPEvent, XDPEventSource},
 };
+use gpui::session_lock::{SessionLockEvent, SessionLockNotSupportedError};
 use gpui::{
     AnyWindowHandle, Bounds, Capslock, CursorStyle, DevicePixels, ExternalDragPayload,
     FileDragPaths, FileDropEvent, ForegroundExecutor, GraphicalEnvironment, KeyDownEvent,
     KeyUpEvent, Keystroke, Modifiers, ModifiersChangedEvent, MouseButton, MouseDownEvent,
     MouseExitEvent, MouseMoveEvent, MouseUpEvent, NavigationDirection, Pixels, PlatformDisplay,
     PlatformFrameSignal, PlatformInput, PlatformKeyboardLayout, PlatformWindow, Point, ScrollDelta,
-    ScrollEvent, ScrollSource, SharedString, Size, TouchPhase, WindowButtonLayout, WindowKind,
-    WindowParams, point, px, size,
+    ScrollEvent, ScrollSource, SharedString, Size, TouchEvent, TouchId, TouchPhase,
+    WindowButtonLayout, WindowKind, WindowParams, point, px, size,
 };
 use gpui_renderer_wgpu::{CompositorGpuHint, GpuContext};
 use wayland_protocols::wp::linux_dmabuf::zv1::client::{
@@ -167,6 +177,22 @@ fn set_ime_cursor_rectangle(
         cursor_rectangle.width,
         cursor_rectangle.height,
     );
+}
+
+fn ime_content_type(secure: bool) -> (ContentHint, ContentPurpose) {
+    if secure {
+        (
+            ContentHint::HiddenText | ContentHint::SensitiveData,
+            ContentPurpose::Password,
+        )
+    } else {
+        (ContentHint::None, ContentPurpose::Normal)
+    }
+}
+
+fn set_ime_content_type(text_input: &zwp_text_input_v3::ZwpTextInputV3, secure: bool) {
+    let (hint, purpose) = ime_content_type(secure);
+    text_input.set_content_type(hint, purpose);
 }
 
 fn update_ime_cursor_rectangle(
@@ -258,6 +284,10 @@ pub(crate) struct Globals {
         Option<wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1>,
     pub(super) decoration_manager: Option<zxdg_decoration_manager_v1::ZxdgDecorationManagerV1>,
     pub(super) layer_shell: Option<zwlr_layer_shell_v1::ZwlrLayerShellV1>,
+    session_lock_manager: Option<ext_session_lock_manager_v1::ExtSessionLockManagerV1>,
+    pub(super) foreign_importer: Option<zxdg_importer_v2::ZxdgImporterV2>,
+    pub(super) shortcuts_inhibit_manager:
+        Option<zwp_keyboard_shortcuts_inhibit_manager_v1::ZwpKeyboardShortcutsInhibitManagerV1>,
     pub(super) kde_blur_manager: Option<org_kde_kwin_blur_manager::OrgKdeKwinBlurManager>,
     pub(super) background_effects_manager:
         Option<ext_background_effect_manager_v1::ExtBackgroundEffectManagerV1>,
@@ -310,6 +340,9 @@ impl Globals {
             fractional_scale_manager: globals.bind(&qh, 1..=1, ()).ok(),
             decoration_manager: globals.bind(&qh, 1..=1, ()).ok(),
             layer_shell: globals.bind(&qh, 1..=5, ()).ok(),
+            session_lock_manager: globals.bind(&qh, 1..=1, ()).ok(),
+            shortcuts_inhibit_manager: globals.bind(&qh, 1..=1, ()).ok(),
+            foreign_importer: globals.bind(&qh, 1..=1, ()).ok(),
             kde_blur_manager: globals.bind(&qh, 1..=1, ()).ok(),
             background_effects_manager: globals.bind(&qh, 1..=1, ()).ok(),
             text_input_manager: globals.bind(&qh, 1..=1, ()).ok(),
@@ -359,13 +392,24 @@ pub(crate) struct Output {
     pub(super) refresh_interval: Option<Duration>,
 }
 
+/// The lock on the session, from the request for it until it ends.
+struct SessionLock {
+    lock: ext_session_lock_v1::ExtSessionLockV1,
+    locked: bool,
+}
+
 pub(crate) struct WaylandClientState {
+    connection: Connection,
+    session_lock: Option<SessionLock>,
+    session_lock_callback: Option<Box<dyn FnMut(SessionLockEvent)>>,
     serial_tracker: SerialTracker,
     globals: Globals,
     pub(super) gpu_context: GpuContext,
     pub(super) compositor_gpu: Option<CompositorGpuHint>,
     wl_seat: wl_seat::WlSeat, // TODO: Multi seat support
     wl_pointer: Option<wl_pointer::WlPointer>,
+    wl_touch: Option<wl_touch::WlTouch>,
+    touches: TouchPoints,
     pinch_gesture: Option<zwp_pointer_gesture_pinch_v1::ZwpPointerGesturePinchV1>,
     pinch_scale: f32,
     wl_keyboard: Option<wl_keyboard::WlKeyboard>,
@@ -422,6 +466,8 @@ pub(crate) struct WaylandClientState {
     registrations: Vec<RegistrationToken>,
     common: Rc<RefCell<LinuxCommon>>,
     ime_enabled: Option<bool>,
+    /// Whether the focused text is a secret, so the input method must not learn it.
+    secure_input: bool,
 }
 
 struct DragState<DataOffer = wl_data_offer::WlDataOffer, Window = WaylandWindowStatePtr> {
@@ -618,6 +664,8 @@ pub(crate) enum PendingActivation {
     Path(PathBuf),
     /// A window from ourselves to raise.
     Window(ObjectId),
+    /// A token to give to the caller, for another application to use.
+    Token(Mutex<Option<oneshot::Sender<String>>>),
 }
 
 impl WaylandClientState {
@@ -781,7 +829,7 @@ impl WaylandClientStatePtr {
         };
 
         text_input.enable();
-        text_input.set_content_type(ContentHint::None, ContentPurpose::Normal);
+        set_ime_content_type(&text_input, state.secure_input);
         let mut cursor_rectangle = None;
         if let Some(window) = state.keyboard_focused_window.clone() {
             drop(state);
@@ -795,6 +843,21 @@ impl WaylandClientStatePtr {
         text_input.commit();
         state.last_ime_cursor_rectangle = cursor_rectangle;
         state.text_input = Some(text_input);
+    }
+
+    pub(super) fn set_secure_input(&self, secure: bool) {
+        let client = self.get_client();
+        let mut state = client.borrow_mut();
+        if state.secure_input == secure {
+            return;
+        }
+        state.secure_input = secure;
+        if state.ime_enabled == Some(true)
+            && let Some(text_input) = &state.text_input
+        {
+            set_ime_content_type(text_input, secure);
+            text_input.commit();
+        }
     }
 
     pub(super) fn disable_ime(&self) {
@@ -904,6 +967,10 @@ impl WaylandClientStatePtr {
         {
             state.cursor_hidden_window = Some(window);
         }
+        state
+            .touches
+            .active
+            .retain(|_, touch| !touch.window.ptr_eq(&closed_window));
     }
 }
 
@@ -1146,12 +1213,17 @@ impl WaylandConnection {
         let cursor = Cursor::new(&conn, &globals, 24);
 
         let state = Rc::new(RefCell::new(WaylandClientState {
+            connection: conn.clone(),
+            session_lock: None,
+            session_lock_callback: None,
             serial_tracker: SerialTracker::new(),
             globals,
             gpu_context,
             compositor_gpu,
             wl_seat: seat,
             wl_pointer: None,
+            wl_touch: None,
+            touches: TouchPoints::default(),
             wl_keyboard: None,
             pinch_gesture: None,
             pinch_scale: 1.0,
@@ -1225,6 +1297,7 @@ impl WaylandConnection {
             },
             registrations: Vec::new(),
             ime_enabled: None,
+            secure_input: false,
         }));
 
         // From here on, `Drop` removes whatever was registered if a later step fails.
@@ -1412,6 +1485,7 @@ impl WaylandConnection {
                 });
                 (Some(parent), popup_grab.flatten())
             }
+            WindowKind::SessionLock => (None, None),
             _ => (state.keyboard_focused_window.clone(), None),
         };
 
@@ -1423,6 +1497,26 @@ impl WaylandConnection {
                 .find(|(id, _)| id.protocol_id() as u64 == target_protocol_id)
                 .map(|(_, output)| output.clone())
         });
+
+        let session_lock = if params.kind == WindowKind::SessionLock {
+            let Some(session_lock) = &state.session_lock else {
+                anyhow::bail!("the session is not being locked; call `lock_session` first");
+            };
+            let Some(output) = &target_output else {
+                anyhow::bail!("a session lock window needs the id of a connected display");
+            };
+            // A second lock surface for an output is a fatal protocol error.
+            if state
+                .windows
+                .values()
+                .any(|window| window.session_lock_output() == Some(output.id()))
+            {
+                anyhow::bail!("this display already has a session lock window");
+            }
+            Some(session_lock.lock.clone())
+        } else {
+            None
+        };
 
         let appearance = state.common.borrow().appearance;
         let compositor_gpu = state.compositor_gpu.take();
@@ -1438,6 +1532,7 @@ impl WaylandConnection {
             parent,
             popup_grab,
             target_output,
+            session_lock,
         )?;
 
         if window.0.toplevel().is_some() {
@@ -1446,6 +1541,45 @@ impl WaylandConnection {
         state.windows.insert(surface_id, window.0.clone());
 
         Ok(Box::new(window))
+    }
+
+    pub(crate) fn lock_session(
+        &self,
+        callback: Box<dyn FnMut(SessionLockEvent)>,
+    ) -> anyhow::Result<()> {
+        let mut state = self.0.borrow_mut();
+        anyhow::ensure!(
+            state.session_lock.is_none(),
+            "the session is already being locked"
+        );
+        let Some(manager) = &state.globals.session_lock_manager else {
+            return Err(SessionLockNotSupportedError.into());
+        };
+        let lock = manager.lock(&state.globals.qh, ());
+        state.session_lock = Some(SessionLock {
+            lock,
+            locked: false,
+        });
+        state.session_lock_callback = Some(callback);
+        Ok(())
+    }
+
+    pub(crate) fn unlock_session(&self) -> anyhow::Result<()> {
+        let connection = {
+            let mut state = self.0.borrow_mut();
+            // Unlocking before the `locked` event is a fatal protocol error.
+            let Some(session_lock) = state.session_lock.take_if(|lock| lock.locked) else {
+                anyhow::bail!("the session is not locked");
+            };
+            session_lock.lock.unlock_and_destroy();
+            state.connection.clone()
+        };
+        // The compositor has to have the request before this process may exit,
+        // or the session stays locked.
+        connection
+            .roundtrip()
+            .context("failed to tell the compositor to unlock the session")?;
+        Ok(())
     }
 
     pub(crate) fn set_cursor_style(&self, style: CursorStyle) {
@@ -1739,6 +1873,9 @@ impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for WaylandClientStat
                     if let Some(wl_keyboard) = state.wl_keyboard.take() {
                         wl_keyboard.release();
                     }
+                    if let Some(wl_touch) = state.wl_touch.take() {
+                        wl_touch.release();
+                    }
                     state.wl_seat.release();
                     state.wl_seat = registry.bind::<wl_seat::WlSeat, _, _>(name, version, qh, ());
                 }
@@ -1779,7 +1916,12 @@ impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for WaylandClientStat
 }
 
 delegate_noop!(WaylandClientStatePtr: ignore xdg_activation_v1::XdgActivationV1);
+delegate_noop!(WaylandClientStatePtr: ignore ext_session_lock_manager_v1::ExtSessionLockManagerV1);
 delegate_noop!(WaylandClientStatePtr: ignore xdg_system_bell_v1::XdgSystemBellV1);
+delegate_noop!(WaylandClientStatePtr: ignore zxdg_importer_v2::ZxdgImporterV2);
+delegate_noop!(WaylandClientStatePtr: ignore zxdg_imported_v2::ZxdgImportedV2);
+delegate_noop!(WaylandClientStatePtr: ignore zwp_keyboard_shortcuts_inhibit_manager_v1::ZwpKeyboardShortcutsInhibitManagerV1);
+delegate_noop!(WaylandClientStatePtr: ignore zwp_keyboard_shortcuts_inhibitor_v1::ZwpKeyboardShortcutsInhibitorV1);
 delegate_noop!(WaylandClientStatePtr: ignore wl_compositor::WlCompositor);
 delegate_noop!(WaylandClientStatePtr: ignore wp_cursor_shape_device_v1::WpCursorShapeDeviceV1);
 delegate_noop!(WaylandClientStatePtr: ignore wp_cursor_shape_manager_v1::WpCursorShapeManagerV1);
@@ -1986,6 +2128,75 @@ impl Dispatch<zwlr_layer_surface_v1::ZwlrLayerSurfaceV1, ObjectId> for WaylandCl
     }
 }
 
+impl Dispatch<ext_session_lock_v1::ExtSessionLockV1, ()> for WaylandClientStatePtr {
+    fn event(
+        this: &mut Self,
+        lock: &ext_session_lock_v1::ExtSessionLockV1,
+        event: <ext_session_lock_v1::ExtSessionLockV1 as Proxy>::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        let client = this.get_client();
+        let mut state = client.borrow_mut();
+        let Some(session_lock) = state
+            .session_lock
+            .as_mut()
+            .filter(|session_lock| session_lock.lock == *lock)
+        else {
+            return;
+        };
+        let event = match event {
+            ext_session_lock_v1::Event::Locked => {
+                session_lock.locked = true;
+                SessionLockEvent::Locked
+            }
+            ext_session_lock_v1::Event::Finished => {
+                // A lock which was never granted is only to be destroyed. One
+                // which was stays, for the app to release with `unlock_session`.
+                if !session_lock.locked {
+                    lock.destroy();
+                    state.session_lock = None;
+                }
+                SessionLockEvent::Finished
+            }
+            _ => return,
+        };
+        // The callback re-enters GPUI, which borrows the client.
+        let Some(mut callback) = state.session_lock_callback.take() else {
+            return;
+        };
+        drop(state);
+        callback(event);
+        client
+            .borrow_mut()
+            .session_lock_callback
+            .get_or_insert(callback);
+    }
+}
+
+impl Dispatch<ext_session_lock_surface_v1::ExtSessionLockSurfaceV1, ObjectId>
+    for WaylandClientStatePtr
+{
+    fn event(
+        this: &mut Self,
+        _: &ext_session_lock_surface_v1::ExtSessionLockSurfaceV1,
+        event: <ext_session_lock_surface_v1::ExtSessionLockSurfaceV1 as Proxy>::Event,
+        surface_id: &ObjectId,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        let client = this.get_client();
+        let mut state = client.borrow_mut();
+        let Some(window) = get_window(&mut state, surface_id) else {
+            return;
+        };
+
+        drop(state);
+        window.handle_session_lock_surface_event(event);
+    }
+}
+
 impl Dispatch<xdg_popup::XdgPopup, ObjectId> for WaylandClientStatePtr {
     fn event(
         this: &mut Self,
@@ -2053,6 +2264,11 @@ impl Dispatch<xdg_activation_token_v1::XdgActivationTokenV1, PendingActivation>
                 }
                 PendingActivation::Path(path) => {
                     reveal_path_internal(executor, path.clone(), Some(token), environment)
+                }
+                PendingActivation::Token(sender) => {
+                    if let Some(sender) = sender.lock().ok().and_then(|mut sender| sender.take()) {
+                        sender.send(token).ok();
+                    }
                 }
                 PendingActivation::Window(window) => {
                     let activation = state.globals.activation.clone();
@@ -2130,6 +2346,127 @@ impl Dispatch<wl_seat::WlSeat, ()> for WaylandClientStatePtr {
 
                 state.wl_pointer = Some(pointer);
             }
+            if capabilities.contains(wl_seat::Capability::Touch) {
+                if state.wl_touch.is_none() {
+                    state.wl_touch = Some(seat.get_touch(qh, ()));
+                }
+            } else if let Some(wl_touch) = state.wl_touch.take() {
+                wl_touch.release();
+                let cancelled = state.touches.cancel();
+                drop(state);
+                dispatch_touches(cancelled);
+            }
+        }
+    }
+}
+
+/// One finger on the screen, followed from `down` to `up`.
+struct TouchPoint {
+    window: WaylandWindowStatePtr,
+    id: TouchId,
+    position: Point<Pixels>,
+}
+
+/// Wayland reuses its touch point ids as soon as a finger lifts, but GPUI
+/// needs ids that are never reused, so each contact gets a fresh one.
+#[derive(Default)]
+struct TouchPoints {
+    active: FxHashMap<i32, TouchPoint>,
+    last_id: u64,
+}
+
+impl TouchPoints {
+    fn cancel(&mut self) -> Vec<(TouchPoint, TouchPhase)> {
+        self.active
+            .drain()
+            .map(|(_, touch)| (touch, TouchPhase::Cancelled))
+            .collect()
+    }
+}
+
+/// Call without holding the client state: handlers reach back into it.
+fn dispatch_touches(touches: impl IntoIterator<Item = (TouchPoint, TouchPhase)>) {
+    for (touch, phase) in touches {
+        touch.window.handle_input(PlatformInput::Touch(TouchEvent {
+            id: touch.id,
+            phase,
+            position: touch.position,
+            predicted_position: None,
+            force: None,
+            timestamp: None,
+        }));
+    }
+}
+
+impl Dispatch<wl_touch::WlTouch, ()> for WaylandClientStatePtr {
+    fn event(
+        this: &mut Self,
+        _: &wl_touch::WlTouch,
+        event: wl_touch::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        let client = this.get_client();
+        let mut state = client.borrow_mut();
+        match event {
+            wl_touch::Event::Down {
+                serial,
+                surface,
+                id,
+                x,
+                y,
+                ..
+            } => {
+                // Menus and activation requests are tied to the last press.
+                state.serial_tracker.update(SerialKind::MousePress, serial);
+                let Some(window) = get_window(&mut state, &surface.id()) else {
+                    return;
+                };
+                if window.is_blocked() {
+                    return;
+                }
+                state.touches.last_id += 1;
+                let touch = TouchPoint {
+                    window: window.clone(),
+                    id: TouchId(state.touches.last_id),
+                    position: point(px(x as f32), px(y as f32)),
+                };
+                let started = TouchPoint {
+                    window,
+                    id: touch.id,
+                    position: touch.position,
+                };
+                state.touches.active.insert(id, touch);
+                drop(state);
+                dispatch_touches([(started, TouchPhase::Started)]);
+            }
+            wl_touch::Event::Motion { id, x, y, .. } => {
+                let Some(touch) = state.touches.active.get_mut(&id) else {
+                    return;
+                };
+                touch.position = point(px(x as f32), px(y as f32));
+                let moved = TouchPoint {
+                    window: touch.window.clone(),
+                    id: touch.id,
+                    position: touch.position,
+                };
+                drop(state);
+                dispatch_touches([(moved, TouchPhase::Moved)]);
+            }
+            wl_touch::Event::Up { id, .. } => {
+                let Some(touch) = state.touches.active.remove(&id) else {
+                    return;
+                };
+                drop(state);
+                dispatch_touches([(touch, TouchPhase::Ended)]);
+            }
+            wl_touch::Event::Cancel => {
+                let cancelled = state.touches.cancel();
+                drop(state);
+                dispatch_touches(cancelled);
+            }
+            _ => {}
         }
     }
 }

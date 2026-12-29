@@ -243,6 +243,9 @@ pub use platform::VisualTestPlatform;
 pub use platform::WindowingModes;
 #[cfg(all(any(target_os = "linux", target_os = "freebsd"), feature = "wayland"))]
 pub use platform::layer_shell;
+
+#[cfg(all(any(target_os = "linux", target_os = "freebsd"), feature = "wayland"))]
+pub use platform::session_lock;
 pub use platform::{
     A11yCallbacks, ActivityGuard, AppLifecyclePhase, AsKeystroke, AtlasEntry, AtlasKey,
     Autocapitalize, Capslock, ClipboardEntry, ClipboardItem, ClipboardKind, ClipboardReadError,

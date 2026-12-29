@@ -1,0 +1,1 @@
+gpui: `TextInputConfiguration::secure` marks a focused text region as a secret. On Wayland the input method is then told the field is a password with sensitive, hidden content, so it does not show, learn or predict it.

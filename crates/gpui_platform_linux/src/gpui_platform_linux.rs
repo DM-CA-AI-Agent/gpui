@@ -13,5 +13,7 @@ cfg_select! {
         #[cfg(feature = "test-support")]
         pub use linux::visual_test_platform;
         pub use linux::{current_platform, linux_platform};
+        #[cfg(feature = "headless-renderer")]
+        pub use linux::{EmbeddedPlatform, offscreen_platform};
     }
 }

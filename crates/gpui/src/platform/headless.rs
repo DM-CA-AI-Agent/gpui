@@ -4,6 +4,8 @@
 //! sprite atlas hands out tiles without uploading pixels. A timer stands in for the compositor's
 //! frame callbacks. This lets command-line tools drive real `Window`-based code paths.
 
+#[cfg(any(test, feature = "headless-renderer"))]
+use crate::PlatformHeadlessRenderer;
 use crate::{
     Bounds, Capslock, DispatchEventResult, DisplayId, DrawOutcome, ForegroundExecutor,
     FrameRequestSource, GpuSpecs, HeadlessAtlas, Modifiers, Pixels, PlatformAtlas, PlatformDisplay,
@@ -46,16 +48,41 @@ impl HeadlessWindows {
         Rc::strong_count(&self.lease) == 1
     }
 
+    /// Opens a window whose frames `renderer` can draw off screen, at `scale_factor` device
+    /// pixels per logical pixel. Read them with [`crate::Window::render_to_image`].
+    #[cfg(any(test, feature = "headless-renderer"))]
+    pub fn open_offscreen(
+        &self,
+        params: WindowParams,
+        appearance: WindowAppearance,
+        renderer: Box<dyn PlatformHeadlessRenderer>,
+        scale_factor: f32,
+    ) -> Box<dyn PlatformWindow> {
+        let mut window = self.window(params, appearance);
+        window.sprite_atlas = renderer.sprite_atlas();
+        window.offscreen = Some(Offscreen {
+            renderer: RefCell::new(renderer),
+            scale_factor: std::cell::Cell::new(scale_factor),
+        });
+        Box::new(window)
+    }
+
     /// Opens a window that keeps `appearance` for its lifetime.
     pub fn open(
         &self,
         params: WindowParams,
         appearance: WindowAppearance,
     ) -> Box<dyn PlatformWindow> {
-        Box::new(HeadlessWindow {
+        Box::new(self.window(params, appearance))
+    }
+
+    fn window(&self, params: WindowParams, appearance: WindowAppearance) -> HeadlessWindow {
+        HeadlessWindow {
             foreground_executor: self.foreground_executor.clone(),
             appearance,
-            sprite_atlas: Rc::new(HeadlessAtlas::default()),
+            sprite_atlas: Rc::new(HeadlessAtlas::default()) as Rc<dyn PlatformAtlas>,
+            #[cfg(any(test, feature = "headless-renderer"))]
+            offscreen: None,
             state: Rc::new(RefCell::new(HeadlessWindowState {
                 window_bounds: params.window_bounds,
                 title: params
@@ -71,16 +98,24 @@ impl HeadlessWindows {
                 on_moved: None,
             })),
             _lease: self.lease.clone(),
-        })
+        }
     }
 }
 
 struct HeadlessWindow {
     foreground_executor: ForegroundExecutor,
     appearance: WindowAppearance,
-    sprite_atlas: Rc<HeadlessAtlas>,
+    sprite_atlas: Rc<dyn PlatformAtlas>,
+    #[cfg(any(test, feature = "headless-renderer"))]
+    offscreen: Option<Offscreen>,
     state: Rc<RefCell<HeadlessWindowState>>,
     _lease: Rc<()>,
+}
+
+#[cfg(any(test, feature = "headless-renderer"))]
+struct Offscreen {
+    renderer: RefCell<Box<dyn PlatformHeadlessRenderer>>,
+    scale_factor: std::cell::Cell<f32>,
 }
 
 struct HeadlessWindowState {
@@ -251,7 +286,32 @@ impl PlatformWindow for HeadlessWindow {
     }
 
     fn scale_factor(&self) -> f32 {
+        #[cfg(any(test, feature = "headless-renderer"))]
+        if let Some(offscreen) = &self.offscreen {
+            return offscreen.scale_factor.get();
+        }
         1.0
+    }
+
+    #[cfg(any(test, feature = "headless-renderer"))]
+    fn render_to_image(&self, scene: &Scene) -> anyhow::Result<crate::BgraImage> {
+        let Some(offscreen) = &self.offscreen else {
+            anyhow::bail!("this headless window has no renderer");
+        };
+        let size = self
+            .content_size()
+            .to_device_pixels(offscreen.scale_factor.get());
+        offscreen
+            .renderer
+            .borrow_mut()
+            .render_scene_to_image(scene, size)
+    }
+
+    #[cfg(any(test, feature = "headless-renderer"))]
+    fn set_offscreen_scale_factor(&self, scale_factor: f32) {
+        if let Some(offscreen) = &self.offscreen {
+            offscreen.scale_factor.set(scale_factor);
+        }
     }
 
     fn appearance(&self) -> WindowAppearance {
@@ -300,6 +360,11 @@ impl PlatformWindow for HeadlessWindow {
     }
 
     fn visibility(&self) -> WindowVisibility {
+        // An off-screen window's frames are read back, so it counts as visible.
+        #[cfg(any(test, feature = "headless-renderer"))]
+        if self.offscreen.is_some() {
+            return WindowVisibility::Visible;
+        }
         // `draw` discards every scene.
         WindowVisibility::Hidden
     }

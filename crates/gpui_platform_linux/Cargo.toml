@@ -20,7 +20,9 @@ doctest = false
 
 [features]
 default = ["wayland", "x11"]
-test-support = ["gpui/test-support", "gpui_renderer_wgpu?/test-support"]
+test-support = ["gpui/test-support", "gpui_renderer_wgpu?/test-support", "headless-renderer"]
+# `offscreen_platform`: headless windows that render into images.
+headless-renderer = ["gpui/headless-renderer", "gpui_renderer_wgpu/headless-renderer", "text-system"]
 # Shape text with cosmic-text. Without it, every character has the same width.
 text-system = ["gpui_renderer_wgpu"]
 wayland = [

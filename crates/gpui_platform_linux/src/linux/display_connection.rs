@@ -1,5 +1,7 @@
 use std::{path::PathBuf, rc::Rc};
 
+#[cfg(feature = "wayland")]
+use gpui::session_lock::{SessionLockEvent, SessionLockNotSupportedError};
 use gpui::{
     AnyWindowHandle, ClipboardImagePreferences, ClipboardItem, ClipboardKind, CursorStyle,
     GraphicalEnvironment, HeadlessWindows, PlatformDisplay, PlatformKeyboardLayout, PlatformWindow,
@@ -147,6 +149,25 @@ impl DisplayConnection {
             connection => connection.open_window(handle, params),
             headless(windows) => Ok(windows.open(params, appearance))
         )
+    }
+
+    #[cfg(feature = "wayland")]
+    pub(crate) fn lock_session(
+        &self,
+        callback: Box<dyn FnMut(SessionLockEvent)>,
+    ) -> anyhow::Result<()> {
+        match self {
+            DisplayConnection::Wayland(connection) => connection.lock_session(callback),
+            _ => Err(SessionLockNotSupportedError.into()),
+        }
+    }
+
+    #[cfg(feature = "wayland")]
+    pub(crate) fn unlock_session(&self) -> anyhow::Result<()> {
+        match self {
+            DisplayConnection::Wayland(connection) => connection.unlock_session(),
+            _ => Err(SessionLockNotSupportedError.into()),
+        }
     }
 
     pub(crate) fn active_window(&self) -> Option<AnyWindowHandle> {

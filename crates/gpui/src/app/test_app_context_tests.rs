@@ -302,7 +302,7 @@ fn malformed_test_keystroke_identifies_the_invalid_token() {
 #[test]
 fn simulated_mouse_motion_restores_the_cursor() {
     let mut cx = TestAppContext::single().add_empty_window();
-    cx.platform().hide_cursor_until_mouse_moves();
+    cx.update(|_, cx| cx.hide_cursor_until_mouse_moves());
     assert!(!cx.platform().is_cursor_visible());
     cx.simulate_mouse_move(point(px(10.), px(10.)), None, Modifiers::none());
     assert!(cx.platform().is_cursor_visible());

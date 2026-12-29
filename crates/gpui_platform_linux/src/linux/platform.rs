@@ -27,6 +27,8 @@ use xkbcommon::xkb::{self, Keycode, Keysym, State};
 use crate::linux::{
     Backend, DisplayConnection, LinuxDispatcher, PriorityQueueCalloopReceiver, select_backend,
 };
+#[cfg(feature = "wayland")]
+use gpui::session_lock::SessionLockEvent;
 use gpui::{
     ActivityGuard, AnyWindowHandle, ClipboardImagePreferences, ClipboardItem, ClipboardKind,
     CursorStyle, ForegroundExecutor, GraphicalEnvironment, HeadlessWindows, PathPromptOptions,
@@ -289,6 +291,14 @@ pub(crate) struct LinuxPlatform {
     event_loop: RefCell<Option<EventLoop<'static, ()>>>,
     loop_handle: LoopHandle<'static, ()>,
     connection: RefCell<DisplayConnection>,
+    /// The scale factor to render headless windows at, when they are to be rendered at all.
+    #[cfg(feature = "headless-renderer")]
+    offscreen_scale_factor: Option<f32>,
+    #[cfg(feature = "headless-renderer")]
+    embedded: bool,
+    /// The GPU device and atlas every window of an embedded platform draws with.
+    #[cfg(feature = "headless-renderer")]
+    shared_renderer: RefCell<Option<SharedRenderer>>,
     clipboard_image_preferences: RefCell<ClipboardImagePreferences>,
     allowed_modes: WindowingModes,
     /// The mode to start in, applied when `run` starts. Windowed in the process's own
@@ -322,6 +332,37 @@ fn headless_connection(common: &RefCell<LinuxCommon>) -> DisplayConnection {
 }
 
 impl LinuxPlatform {
+    /// Creates a headless platform whose windows render off screen.
+    #[cfg(feature = "headless-renderer")]
+    pub(crate) fn offscreen(scale_factor: f32) -> Self {
+        let mut platform = Self::new(WindowingModes::HEADLESS);
+        platform.offscreen_scale_factor = Some(scale_factor);
+        platform
+    }
+
+    /// Creates an offscreen platform whose `run` returns at once, for a host that owns the
+    /// event loop.
+    #[cfg(feature = "headless-renderer")]
+    fn embedded() -> Self {
+        let mut platform = Self::offscreen(1.0);
+        platform.embedded = true;
+        platform
+    }
+
+    /// The embedded platform's renderer, created when its first window opens.
+    #[cfg(feature = "headless-renderer")]
+    fn shared(&self) -> anyhow::Result<SharedRenderer> {
+        let mut shared = self.shared_renderer.borrow_mut();
+        if let Some(renderer) = shared.as_ref() {
+            return Ok(renderer.clone());
+        }
+        let renderer = SharedRenderer(Rc::new(RefCell::new(
+            gpui_renderer_wgpu::WgpuHeadlessRenderer::new_transparent()?,
+        )));
+        *shared = Some(renderer.clone());
+        Ok(renderer)
+    }
+
     /// Creates the platform, headless until `run` connects it in its initial mode.
     pub(crate) fn new(allowed_modes: WindowingModes) -> Self {
         let startup = StartupEnvironment {
@@ -341,6 +382,12 @@ impl LinuxPlatform {
             common,
             event_loop: RefCell::new(Some(event_loop)),
             loop_handle,
+            #[cfg(feature = "headless-renderer")]
+            offscreen_scale_factor: None,
+            #[cfg(feature = "headless-renderer")]
+            embedded: false,
+            #[cfg(feature = "headless-renderer")]
+            shared_renderer: RefCell::new(None),
             connection: RefCell::new(connection),
             clipboard_image_preferences: RefCell::default(),
             allowed_modes,
@@ -670,6 +717,11 @@ impl Platform for LinuxPlatform {
         self.connect_initially();
         on_finish_launching();
 
+        #[cfg(feature = "headless-renderer")]
+        if self.embedded {
+            return;
+        }
+
         let mut event_loop = self
             .event_loop
             .borrow_mut()
@@ -775,6 +827,16 @@ impl Platform for LinuxPlatform {
         self.connection.borrow().displays()
     }
 
+    #[cfg(feature = "wayland")]
+    fn lock_session(&self, callback: Box<dyn FnMut(SessionLockEvent)>) -> anyhow::Result<()> {
+        self.connection.borrow().lock_session(callback)
+    }
+
+    #[cfg(feature = "wayland")]
+    fn unlock_session(&self) -> anyhow::Result<()> {
+        self.connection.borrow().unlock_session()
+    }
+
     fn on_displays_changed(&self, callback: Box<dyn FnMut()>) {
         self.with_common(|common| common.callbacks.displays_changed = Some(callback));
     }
@@ -795,6 +857,17 @@ impl Platform for LinuxPlatform {
         let window_bounds = options.window_bounds;
         let appearance = self.window_appearance();
         let connection = self.connection.borrow();
+        #[cfg(feature = "headless-renderer")]
+        if let Some(scale_factor) = self.offscreen_scale_factor
+            && let DisplayConnection::Headless(windows) = &*connection
+        {
+            let renderer: Box<dyn gpui::PlatformHeadlessRenderer> = if self.embedded {
+                Box::new(self.shared()?)
+            } else {
+                Box::new(gpui_renderer_wgpu::WgpuHeadlessRenderer::new()?)
+            };
+            return Ok(windows.open_offscreen(options, appearance, renderer, scale_factor));
+        }
         let window = connection.open_window(handle, options, appearance)?;
         if connection.is_headless() {
             // Headless windows open in the requested state.
@@ -2267,5 +2340,86 @@ mod display_mode_tests {
             format!("{error:#}").contains(expected),
             "expected an error containing {expected:?}, got: {error:#}"
         );
+    }
+}
+
+/// One renderer shared by the windows of an embedded platform, which draw one at a time.
+#[cfg(feature = "headless-renderer")]
+#[derive(Clone)]
+struct SharedRenderer(Rc<RefCell<gpui_renderer_wgpu::WgpuHeadlessRenderer>>);
+
+#[cfg(feature = "headless-renderer")]
+impl gpui::PlatformHeadlessRenderer for SharedRenderer {
+    fn render_scene_to_image(
+        &mut self,
+        scene: &gpui::Scene,
+        size: gpui::Size<gpui::DevicePixels>,
+    ) -> anyhow::Result<gpui::BgraImage> {
+        self.0.borrow_mut().render_scene_to_image(scene, size)
+    }
+
+    fn render_scene(
+        &mut self,
+        scene: &gpui::Scene,
+        size: gpui::Size<gpui::DevicePixels>,
+    ) -> anyhow::Result<()> {
+        self.0.borrow_mut().render_scene(scene, size)
+    }
+
+    fn sprite_atlas(&self) -> Rc<dyn gpui::PlatformAtlas> {
+        self.0.borrow().sprite_atlas()
+    }
+}
+
+/// GPUI inside a program that runs its own calloop event loop, such as a compositor.
+///
+/// Uncovered parts of an image are transparent and its pixels have premultiplied alpha.
+///
+/// Start the app with `Application::with_platform(embedded.platform()).run_embedded(..)`,
+/// watch [`AsFd::as_fd`](std::os::fd::AsFd) for readability and call
+/// [`Self::dispatch_pending`] when it is, then draw windows with `Window::draw` and read
+/// them with `Window::render_to_image`.
+#[cfg(feature = "headless-renderer")]
+pub struct EmbeddedPlatform {
+    platform: Rc<LinuxPlatform>,
+    /// The platform's event loop descriptor, duplicated so it can be borrowed.
+    fd: std::os::fd::OwnedFd,
+}
+
+#[cfg(feature = "headless-renderer")]
+impl EmbeddedPlatform {
+    /// Creates a platform on the calling thread, which becomes GPUI's main thread.
+    pub fn new() -> anyhow::Result<Self> {
+        use std::os::fd::AsFd as _;
+        let platform = Rc::new(LinuxPlatform::embedded());
+        let fd = platform
+            .event_loop
+            .borrow()
+            .as_ref()
+            .context("the event loop is already running")?
+            .as_fd()
+            .try_clone_to_owned()?;
+        Ok(Self { platform, fd })
+    }
+
+    /// The platform to build the application with.
+    pub fn platform(&self) -> Rc<dyn gpui::Platform> {
+        self.platform.clone()
+    }
+
+    /// Runs the main thread tasks that are ready, without blocking. Call it outside of
+    /// any application update.
+    pub fn dispatch_pending(&self) -> anyhow::Result<()> {
+        if let Some(event_loop) = self.platform.event_loop.borrow_mut().as_mut() {
+            event_loop.dispatch(Some(std::time::Duration::ZERO), &mut ())?;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(feature = "headless-renderer")]
+impl std::os::fd::AsFd for EmbeddedPlatform {
+    fn as_fd(&self) -> std::os::fd::BorrowedFd<'_> {
+        self.fd.as_fd()
     }
 }
